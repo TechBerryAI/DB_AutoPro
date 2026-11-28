@@ -15,9 +15,39 @@ from desktop.ui_helpers import confirm
 from desktop.theme import ThemeManager, themed_scrollable_frame
 
 SIDEBAR_WIDTH = 280
-ENTRY_HEIGHT = 36
+ENTRY_HEIGHT = 28
 ICON_TILE = 88
 SHOW_SAVED_CONNECTIONS_SIDEBAR = False
+
+# Windows 11 Control Panel palette — Servers page only (UI chrome; backends unchanged).
+WIN_BG = "#FFFFFF"
+WIN_CONTENT = "#FFFFFF"
+WIN_BORDER = "#D0D0D0"
+WIN_NAV = "#F3F3F3"
+WIN_TAB = "#F3F3F3"
+WIN_TAB_ACTIVE = "#FFFFFF"
+WIN_TEXT = "#000000"
+WIN_MUTED = "#5C5C5C"
+WIN_BTN = "#E1E1E1"
+WIN_BTN_BORDER = "#ADADAD"
+WIN_BTN_HOVER = "#D0D0D0"
+WIN_GROUP = "#D0D0D0"
+WIN_HOVER = "#E5F3FF"
+WIN_SELECTED = "#CCE8FF"
+WIN_ACCENT = "#0078D7"
+WIN_FONT = ("Segoe UI", 11)
+WIN_FONT_BOLD = ("Segoe UI", 11, "bold")
+WIN_FONT_TITLE = ("Segoe UI", 12, "bold")
+WIN_FONT_SMALL = ("Segoe UI", 10)
+
+# Control Panel home icons (engine + category applets).
+CP_CATEGORIES: list[tuple[str, str, str, str]] = [
+    # key, title, subtitle, color
+    ("Connection", "Connection details", "Host, port, username and database", "#0078D7"),
+    ("SSH", "Linux SSH access", "Tunnel through a Linux server", "#107C10"),
+    ("Saved", "Saved connections", "Open or delete saved profiles", "#8764B8"),
+    ("Tools", "Tools and Help", "Test connection and button guide", "#C239B3"),
+]
 
 # Saved-connection grouping order in the Servers sidebar (3rd panel).
 SERVER_SUBCATEGORIES: list[tuple[DatabaseType, str]] = [
@@ -27,6 +57,14 @@ SERVER_SUBCATEGORIES: list[tuple[DatabaseType, str]] = [
     (DatabaseType.MSSQL, "MSSQL"),
     (DatabaseType.ORACLE, "Oracle"),
 ]
+
+ENGINE_DESCRIPTIONS: dict[DatabaseType, str] = {
+    DatabaseType.POSTGRESQL: "Load PostgreSQL client defaults (port 5432)",
+    DatabaseType.MYSQL: "Load MySQL client defaults (port 3306)",
+    DatabaseType.MONGODB: "Load MongoDB client defaults (port 27017)",
+    DatabaseType.MSSQL: "Load SQL Server client defaults (port 1433)",
+    DatabaseType.ORACLE: "Load Oracle client defaults (port 1521)",
+}
 
 
 class ConnectionPanel(ctk.CTkFrame):
@@ -43,7 +81,7 @@ class ConnectionPanel(ctk.CTkFrame):
         log_callback: Callable[[str, str], None] | None = None,
         **kwargs,
     ) -> None:
-        super().__init__(master, fg_color=theme.c("bg_content"), **kwargs)
+        super().__init__(master, fg_color=WIN_BG, **kwargs)
         self.theme = theme
         self.on_connect_success = on_connect_success
         self.disconnect_callback = disconnect_callback
@@ -55,9 +93,15 @@ class ConnectionPanel(ctk.CTkFrame):
         self._selected_saved: str | None = None
         self._saved_list_buttons: dict[str, ctk.CTkFrame] = {}
         self._db_type_tiles: dict[str, ctk.CTkFrame] = {}
+        self._db_type_radios: dict[str, ctk.CTkRadioButton] = {}
+        self._tab_buttons: dict[str, ctk.CTkButton] = {}
+        self._tab_pages: dict[str, ctk.CTkFrame] = {}
+        self._active_tab = "General"
         self._password_visible = False
         self._linux_password_visible = False
         self._servers_filter: str = "all"
+        self._active_session: ConnectionResult | None = None
+        self._form_dirty = False
 
         self.grid_rowconfigure(0, weight=1)
         if SHOW_SAVED_CONNECTIONS_SIDEBAR:
@@ -68,8 +112,7 @@ class ConnectionPanel(ctk.CTkFrame):
             self._init_sidebar_stubs()
         self._build_main_panel()
         self.bind("<Return>", lambda _e: self._on_connect())
-        if SHOW_SAVED_CONNECTIONS_SIDEBAR:
-            self._refresh_saved_list()
+        self._refresh_saved_list()
         # Initial blank form — do not notify parent (would clear active saved selection on view rebuild).
         self._select_db_type(DatabaseType.POSTGRESQL, load_saved=False, notify=False)
 
@@ -226,137 +269,222 @@ class ConnectionPanel(ctk.CTkFrame):
 
         ctk.CTkFrame(body, fg_color="transparent").pack(fill="both", expand=True)
 
+    def _win_button(
+        self,
+        parent,
+        *,
+        text: str,
+        command,
+        width: int = 88,
+        height: int = 28,
+    ) -> ctk.CTkButton:
+        return ctk.CTkButton(
+            parent,
+            text=text,
+            width=width,
+            height=height,
+            corner_radius=2,
+            fg_color=WIN_BTN,
+            hover_color=WIN_BTN_HOVER,
+            border_width=1,
+            border_color=WIN_BTN_BORDER,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            command=command,
+        )
+
+    def _group_box(self, parent, title: str) -> ctk.CTkFrame:
+        """Windows-style group box (single thin border + title caption)."""
+        wrap = ctk.CTkFrame(parent, fg_color=WIN_CONTENT, corner_radius=0)
+        wrap.pack(fill="both", expand=True, padx=12, pady=(12, 8))
+
+        # Caption sits on the top border like a classic Win32 LabelFrame.
+        caption = ctk.CTkLabel(
+            wrap,
+            text=f"  {title}  ",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            fg_color=WIN_CONTENT,
+        )
+        caption.place(x=10, y=0, anchor="nw")
+
+        box = ctk.CTkFrame(
+            wrap,
+            fg_color=WIN_CONTENT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_GROUP,
+        )
+        box.pack(fill="both", expand=True, padx=0, pady=(8, 0))
+        body = ctk.CTkFrame(box, fg_color=WIN_CONTENT, corner_radius=0)
+        body.pack(fill="both", expand=True, padx=12, pady=(16, 12))
+        return body
+
     def _build_main_panel(self) -> None:
-        main = ctk.CTkFrame(self, fg_color=self.theme.c("bg_content"), corner_radius=0)
+        """Windows 11 Control Panel–style shell for the Servers page (UI only)."""
+        main = ctk.CTkFrame(self, fg_color=WIN_BG, corner_radius=0)
         main.grid(
             row=0,
             column=1 if SHOW_SAVED_CONNECTIONS_SIDEBAR else 0,
             sticky="nsew",
-            padx=24,
-            pady=(12, 0),
+            padx=0,
+            pady=0,
         )
         main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(2, weight=1)
 
-        # Pack the action block first so it stays at the bottom. A scrollable
-        # frame in the same grid steals the cell and leaves a gap under the buttons.
-        footer = ctk.CTkFrame(main, fg_color="transparent")
-        footer.pack(side="bottom", fill="x", pady=(6, 0))
+        # Title (like "All Control Panel Items")
+        title = ctk.CTkFrame(main, fg_color=WIN_BG, corner_radius=0, height=30)
+        title.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 0))
+        ctk.CTkLabel(
+            title,
+            text="All Control Panel Items",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=WIN_TEXT,
+            anchor="w",
+        ).pack(side="left")
+        ctk.CTkLabel(
+            title,
+            text="Server Configuration",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_MUTED,
+            anchor="e",
+        ).pack(side="right")
+
+        # Navigation strip: Back / Forward + breadcrumb address + Search
+        nav = ctk.CTkFrame(
+            main,
+            fg_color=WIN_NAV,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            height=36,
+        )
+        nav.grid(row=1, column=0, sticky="ew", padx=10, pady=(8, 0))
+        nav.grid_propagate(False)
+        nav.grid_columnconfigure(2, weight=1)
+
+        self._back_btn = self._win_button(nav, text="←", command=self._nav_back, width=32, height=24)
+        self._back_btn.grid(row=0, column=0, padx=(6, 2), pady=5)
+        self._fwd_btn = self._win_button(nav, text="→", command=self._nav_forward, width=32, height=24)
+        self._fwd_btn.grid(row=0, column=1, padx=(0, 6), pady=5)
+        self._fwd_btn.configure(state="disabled")
+
+        self._breadcrumb = ctk.CTkLabel(
+            nav,
+            text="Control Panel › Server Configuration",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            fg_color=WIN_CONTENT,
+            corner_radius=0,
+            anchor="w",
+            height=24,
+        )
+        self._breadcrumb.grid(row=0, column=2, sticky="ew", padx=(0, 8), pady=5)
+
+        self._search_var = ctk.StringVar(value="")
+        self._search_entry = ctk.CTkEntry(
+            nav,
+            width=180,
+            height=24,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            placeholder_text="Search Control Panel",
+            textvariable=self._search_var,
+        )
+        self._search_entry.grid(row=0, column=3, padx=(0, 6), pady=5)
+        self._search_entry.bind("<KeyRelease>", lambda _e: self._on_control_panel_search())
+
+        # Hidden tab buttons map kept for compatibility with _show_tab styling.
+        self._tab_buttons = {}
+
+        # Content notebook
+        notebook = ctk.CTkFrame(
+            main,
+            fg_color=WIN_CONTENT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+        )
+        notebook.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 0))
+        notebook.grid_columnconfigure(0, weight=1)
+        notebook.grid_rowconfigure(0, weight=1)
+        self._notebook = notebook
+
+        for name in ("General", "Connection", "SSH", "Saved", "Tools"):
+            page = ctk.CTkFrame(notebook, fg_color=WIN_CONTENT, corner_radius=0)
+            page.grid(row=0, column=0, sticky="nsew")
+            self._tab_pages[name] = page
+
+        self._nav_history: list[str] = ["General"]
+        self._nav_index = 0
+        self._cp_tiles: dict[str, ctk.CTkFrame] = {}
+
+        self._build_general_tab(self._tab_pages["General"])
+        self._build_details_card(self._tab_pages["Connection"])
+        self._build_linux_access_card(self._tab_pages["SSH"])
+        self._build_saved_tab(self._tab_pages["Saved"])
+        self._build_tools_tab(self._tab_pages["Tools"])
+
+        # Status + Windows dialog footer (OK / Cancel / Apply / Help)
+        footer = ctk.CTkFrame(main, fg_color=WIN_BG, corner_radius=0)
+        footer.grid(row=3, column=0, sticky="ew", padx=10, pady=(8, 10))
         footer.grid_columnconfigure(0, weight=1)
 
-        scroll = themed_scrollable_frame(main, self.theme, height=120)
-        scroll.pack(fill="both", expand=True)
-        self._form_scroll = scroll
-
-        self._build_database_type_card(scroll)
-        self._build_linux_access_card(scroll)
-        self._build_details_card(scroll)
-
-        if not SHOW_SAVED_CONNECTIONS_SIDEBAR:
-            self._main_session_bar = ctk.CTkFrame(
-                footer,
-                fg_color=self.theme.c("bg_card_hover"),
-                corner_radius=8,
-                border_width=1,
-                border_color=self.theme.c("border"),
-            )
-            session_row = ctk.CTkFrame(self._main_session_bar, fg_color="transparent")
-            session_row.pack(fill="x", padx=12, pady=4)
-            self._main_session_label = ctk.CTkLabel(
-                session_row,
-                text="",
-                font=ctk.CTkFont(size=12),
-                text_color=self.theme.c("text_primary"),
-                anchor="w",
-            )
-            self._main_session_label.pack(side="left", fill="x", expand=True)
-            self._main_disconnect_btn = ctk.CTkButton(
-                session_row,
-                text="Disconnect",
-                width=110,
-                height=28,
-                fg_color="#7f1d1d",
-                hover_color="#ef4444",
-                text_color="#fecaca",
-                command=self._on_disconnect,
-            )
-            self._main_disconnect_btn.pack(side="right")
-
-        self.status_frame = ctk.CTkFrame(footer, corner_radius=8, fg_color=self.theme.c("bg_card_hover"), border_width=1, border_color=self.theme.c("border"))
-        self.status_frame.grid(row=1 if not SHOW_SAVED_CONNECTIONS_SIDEBAR else 0, column=0, sticky="ew", pady=(0, 6))
-
-        status_inner = ctk.CTkFrame(self.status_frame, fg_color="transparent")
-        status_inner.pack(fill="x", padx=12, pady=4)
-
-        self.status_indicator = ctk.CTkLabel(status_inner, text="●", font=ctk.CTkFont(size=14), text_color=self.theme.c("text_muted"))
-        self.status_indicator.pack(side="left", padx=(0, 8))
-
+        self.status_frame = ctk.CTkFrame(
+            footer,
+            corner_radius=0,
+            fg_color=WIN_CONTENT,
+            border_width=1,
+            border_color=WIN_BORDER,
+        )
+        self.status_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        status_inner = ctk.CTkFrame(self.status_frame, fg_color=WIN_CONTENT)
+        status_inner.pack(fill="x", padx=8, pady=4)
+        self.status_indicator = ctk.CTkLabel(
+            status_inner,
+            text="●",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=WIN_MUTED,
+        )
+        self.status_indicator.pack(side="left", padx=(0, 6))
         self.status_label = ctk.CTkLabel(
             status_inner,
-            text="Enter connection details, then test or connect.",
-            font=ctk.CTkFont(size=12),
-            text_color=self.theme.c("text_muted"),
+            text="Choose a Control Panel item, then use OK to connect.",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_MUTED,
             anchor="w",
             justify="left",
             wraplength=700,
         )
         self.status_label.pack(side="left", fill="x", expand=True)
 
-        actions = ctk.CTkFrame(footer, fg_color="transparent")
-        actions.grid(row=2 if not SHOW_SAVED_CONNECTIONS_SIDEBAR else 1, column=0, sticky="e")
+        actions = ctk.CTkFrame(footer, fg_color=WIN_BG, corner_radius=0)
+        actions.grid(row=1, column=0, sticky="e")
 
-        self.test_btn = ctk.CTkButton(
-            actions,
-            text="Test Connection",
-            width=140,
-            height=32,
-            fg_color=self.theme.c("bg_card"),
-            hover_color=self.theme.c("bg_card_hover"),
-            border_width=1,
-            border_color=self.theme.c("border"),
-            text_color=self.theme.c("text_primary"),
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=self._on_test,
-        )
-        self.test_btn.pack(side="left", padx=(0, 12))
+        # Legacy names preserved — backends still call these.
+        self.connect_btn = self._win_button(actions, text="OK", command=self._on_connect, width=88)
+        self.connect_btn.pack(side="left", padx=(0, 6))
+        self.cancel_btn = self._win_button(actions, text="Cancel", command=self._on_cancel, width=88)
+        self.cancel_btn.pack(side="left", padx=(0, 6))
+        self.save_btn = self._win_button(actions, text="Apply", command=self._save_server, width=88)
+        self.save_btn.pack(side="left", padx=(0, 6))
+        self.test_btn = self._win_button(actions, text="Test", command=self._on_test, width=88)
+        self.test_btn.pack(side="left")
 
-        self.save_btn = ctk.CTkButton(
-            actions,
-            text="Save Connection",
-            width=140,
-            height=32,
-            fg_color=self.theme.c("bg_elevated"),
-            hover_color=self.theme.c("bg_card_hover"),
-            border_width=1,
-            border_color=self.theme.c("border"),
-            text_color=self.theme.c("text_primary"),
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=self._save_server,
-        )
-        self.save_btn.pack(side="left", padx=(0, 12))
-
-        self.delete_btn = ctk.CTkButton(
-            actions,
-            text="Delete Connection",
-            width=150,
-            height=32,
-            fg_color="#b91c1c",
-            hover_color="#dc2626",
-            text_color="#ffffff",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=self._remove_saved,
+        self.delete_btn = self._win_button(
+            actions, text="Delete", command=self._remove_saved, width=88
         )
 
-        self.connect_btn = ctk.CTkButton(
-            actions,
-            text="Connect",
-            width=140,
-            height=32,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color=self.theme.c("primary"),
-            hover_color=self.theme.c("primary_hover"),
-            command=self._on_connect,
-        )
-        self.connect_btn.pack(side="left")
+        self._main_session_bar = None
+        self._main_session_label = None
+        self._main_disconnect_btn = None
+        self._form_scroll = None
+        self._show_tab("General", push_history=False)
         self._sync_action_buttons()
 
     def set_servers_filter(self, db_filter: str = "all") -> None:
@@ -408,97 +536,185 @@ class ConnectionPanel(ctk.CTkFrame):
             self.on_saved_servers_changed(name)
 
     def _add_saved_category_header(self, label: str, count: int) -> None:
-        row = ctk.CTkFrame(self.saved_list, fg_color="transparent")
-        row.pack(fill="x", pady=(10, 4))
+        # Windows group header — flat bar, no box border.
+        row = ctk.CTkFrame(self.saved_list, fg_color="#EFEFEF", corner_radius=0, height=24)
+        row.pack(fill="x", pady=(0, 0))
+        row.pack_propagate(False)
 
         ctk.CTkLabel(
             row,
-            text=label.upper(),
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=self._sidebar_muted(),
-        ).pack(side="left", padx=4)
+            text=f"{label} ({count})",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            text_color=WIN_TEXT,
+            anchor="w",
+        ).pack(side="left", padx=8, pady=2)
 
-        ctk.CTkLabel(
-            row,
-            text=str(count),
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=self._sidebar_secondary(),
-        ).pack(side="right", padx=4)
+        # Single hairline under the group header.
+        ctk.CTkFrame(self.saved_list, fg_color=WIN_BORDER, height=1, corner_radius=0).pack(
+            fill="x"
+        )
 
     def _add_saved_server_row(self, server: SavedServer) -> None:
+        """One Windows ListView row: highlight only, single bottom separator."""
         db_type = DatabaseType(server.db_type)
         meta = DB_ICON_META[db_type]
         active = server.name == self._selected_saved
 
+        # Selected row uses Windows list blue (#0078D7) like Control Panel dialogs.
+        row_bg = WIN_ACCENT if active else WIN_CONTENT
+        row_fg = "#FFFFFF" if active else WIN_TEXT
+        row_muted = "#E5F1FB" if active else WIN_MUTED
+
         item = ctk.CTkFrame(
             self.saved_list,
-            corner_radius=8,
-            fg_color=self.theme.c("primary") if active else self._sidebar_item_bg(),
+            corner_radius=0,
+            fg_color=row_bg,
+            border_width=0,
+            height=36,
         )
-        item.pack(fill="x", pady=3)
+        item.pack(fill="x", pady=0)
+        item.pack_propagate(False)
+        item.grid_columnconfigure(1, weight=1)
 
-        badge = ctk.CTkFrame(item, width=32, height=32, corner_radius=6, fg_color=meta["color"])
-        badge.pack(side="left", padx=(10, 8), pady=10)
-        badge.pack_propagate(False)
+        badge = ctk.CTkFrame(item, width=20, height=20, corner_radius=2, fg_color=meta["color"])
+        badge.grid(row=0, column=0, padx=(8, 8), pady=8, sticky="w")
+        badge.grid_propagate(False)
         ctk.CTkLabel(
             badge,
             text=meta["abbrev"],
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=self._sidebar_text(),
+            font=ctk.CTkFont(family="Segoe UI", size=8, weight="bold"),
+            text_color="#FFFFFF",
         ).place(relx=0.5, rely=0.5, anchor="center")
 
-        text_col = ctk.CTkFrame(item, fg_color="transparent")
-        text_col.pack(side="left", fill="x", expand=True, pady=10)
-
-        ctk.CTkLabel(
-            text_col,
+        name_lbl = ctk.CTkLabel(
+            item,
             text=server.name,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=self._sidebar_text(),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=row_fg,
             anchor="w",
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            text_col,
-            text=f"{meta['label']} · {server.host}",
-            font=ctk.CTkFont(size=11),
-            text_color=self._sidebar_secondary(),
+            width=200,
+        )
+        name_lbl.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=8)
+
+        type_lbl = ctk.CTkLabel(
+            item,
+            text=meta["label"],
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=row_fg,
             anchor="w",
-        ).pack(anchor="w")
+            width=100,
+        )
+        type_lbl.grid(row=0, column=2, sticky="w", padx=(0, 8), pady=8)
+
+        host_lbl = ctk.CTkLabel(
+            item,
+            text=f"{server.host}:{server.port}",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=row_muted,
+            anchor="w",
+            width=160,
+        )
+        host_lbl.grid(row=0, column=3, sticky="w", padx=(0, 8), pady=8)
+        item._name_lbl = name_lbl  # type: ignore[attr-defined]
+        item._type_lbl = type_lbl  # type: ignore[attr-defined]
+        item._host_lbl = host_lbl  # type: ignore[attr-defined]
 
         self._wire_saved_item(item, server, root=True)
         self._saved_list_buttons[server.name] = item
 
-    def _section_card(self, parent: ctk.CTkFrame, title: str) -> ctk.CTkFrame:
-        card = ctk.CTkFrame(
-            parent,
-            corner_radius=12,
-            fg_color=self.theme.c("bg_card"),
-            border_width=1,
-            border_color=self.theme.c("border"),
-        )
-        card.pack(fill="x", pady=(0, 16))
+        # Single 1px rule under the row (Windows list separator).
+        sep = ctk.CTkFrame(self.saved_list, fg_color="#E5E5E5", height=1, corner_radius=0)
+        sep.pack(fill="x")
+        item._win_sep = sep  # type: ignore[attr-defined]
 
-        from desktop.design_system import font as ds_font
+    def _show_tab(self, name: str, *, push_history: bool = True) -> None:
+        if name not in self._tab_pages:
+            return
+        if push_history and name != self._active_tab:
+            hist = getattr(self, "_nav_history", None)
+            if hist is None:
+                self._nav_history = [name]
+                self._nav_index = 0
+            else:
+                self._nav_history = self._nav_history[: self._nav_index + 1]
+                self._nav_history.append(name)
+                self._nav_index = len(self._nav_history) - 1
+        self._active_tab = name
+        for key, page in self._tab_pages.items():
+            if key == name:
+                page.tkraise()
+        self._update_breadcrumb(name)
+        self._update_nav_buttons()
+        if name == "Saved":
+            self._refresh_saved_list()
+        if name == "General":
+            self._apply_db_type_tiles(DatabaseType(self._db_type_var.get()))
 
-        size, weight = self.theme.type_scale("section")
-        ctk.CTkLabel(
-            card,
-            text=title,
-            font=ds_font(self.theme, size, weight=weight),
-            text_color=self.theme.c("text_primary"),
-        ).pack(anchor="w", padx=20, pady=(16, 12))
-        body = ctk.CTkFrame(card, fg_color="transparent")
-        body.pack(fill="x", padx=20, pady=(0, 20))
-        return body
+    def _update_breadcrumb(self, name: str) -> None:
+        label = getattr(self, "_breadcrumb", None)
+        if label is None:
+            return
+        path = {
+            "General": "Control Panel › Server Configuration",
+            "Connection": "Control Panel › Server Configuration › Connection details",
+            "SSH": "Control Panel › Server Configuration › Linux SSH access",
+            "Saved": "Control Panel › Server Configuration › Saved connections",
+            "Tools": "Control Panel › Server Configuration › Tools and Help",
+        }.get(name, "Control Panel › Server Configuration")
+        label.configure(text=path)
+
+    def _update_nav_buttons(self) -> None:
+        back = getattr(self, "_back_btn", None)
+        fwd = getattr(self, "_fwd_btn", None)
+        idx = getattr(self, "_nav_index", 0)
+        hist = getattr(self, "_nav_history", ["General"])
+        if back is not None:
+            back.configure(state="normal" if idx > 0 else "disabled")
+        if fwd is not None:
+            fwd.configure(state="normal" if idx < len(hist) - 1 else "disabled")
+
+    def _nav_back(self) -> None:
+        if getattr(self, "_nav_index", 0) <= 0:
+            return
+        self._nav_index -= 1
+        self._show_tab(self._nav_history[self._nav_index], push_history=False)
+
+    def _nav_forward(self) -> None:
+        hist = getattr(self, "_nav_history", ["General"])
+        if self._nav_index >= len(hist) - 1:
+            return
+        self._nav_index += 1
+        self._show_tab(hist[self._nav_index], push_history=False)
+
+    def _on_control_panel_search(self) -> None:
+        query = (self._search_var.get() if hasattr(self, "_search_var") else "").strip().lower()
+        tiles = getattr(self, "_cp_tiles", {})
+        for key, tile in tiles.items():
+            title = str(getattr(tile, "_cp_title", key)).lower()
+            subtitle = str(getattr(tile, "_cp_subtitle", "")).lower()
+            visible = (not query) or query in title or query in subtitle or query in key.lower()
+            try:
+                if visible:
+                    if not tile.winfo_manager():
+                        tile.grid()
+                else:
+                    tile.grid_remove()
+            except Exception:
+                pass
+        if self._active_tab == "Saved" and query:
+            # Filter happens on next refresh via status hint only — list filter is visual.
+            self._set_status(f"Search: {query}", "info")
+
+    def _on_cancel(self) -> None:
+        """Cancel: disconnect active session, otherwise reset to a new blank form."""
+        if self._active_session is not None:
+            self._on_disconnect()
+            return
+        self._new_connection()
+        self._set_status("Form cleared. Configure a connection, then click Apply or OK.", "info")
 
     def _bind_click_recursive(self, widget, command) -> None:
-        """Bind <Button-1> on ``widget`` and every descendant.
-
-        A composite CTk widget draws its children ON TOP of its own
-        background canvas, so a click anywhere inside it lands on whichever
-        child is actually drawn there — binding only the outer frame leaves
-        every child that covers it dead to clicks.
-        """
+        """Bind <Button-1> on ``widget`` and every descendant."""
         try:
             widget.bind("<Button-1>", lambda _e: command())
         except Exception:
@@ -508,134 +724,344 @@ class ConnectionPanel(ctk.CTkFrame):
 
     def _create_icon_badge(self, parent: ctk.CTkFrame, db_type: DatabaseType, size: int = 40) -> ctk.CTkFrame:
         meta = DB_ICON_META[db_type]
-        badge = ctk.CTkFrame(parent, width=size, height=size, corner_radius=8, fg_color=meta["color"])
+        badge = ctk.CTkFrame(parent, width=size, height=size, corner_radius=2, fg_color=meta["color"])
         badge.pack_propagate(False)
         ctk.CTkLabel(
             badge,
             text=meta["abbrev"],
-            font=ctk.CTkFont(size=max(11, size // 3), weight="bold"),
-            text_color=self._sidebar_text(),
+            font=ctk.CTkFont(family="Segoe UI", size=max(10, size // 3), weight="bold"),
+            text_color="#FFFFFF",
         ).place(relx=0.5, rely=0.5, anchor="center")
         return badge
 
-    def _build_database_type_card(self, parent: ctk.CTkFrame) -> None:
-        body = self._section_card(parent, "Database Type")
+    def _cp_icon_tile(
+        self,
+        parent,
+        *,
+        key: str,
+        title: str,
+        subtitle: str,
+        color: str,
+        abbrev: str,
+        command,
+        row: int,
+        column: int,
+    ) -> ctk.CTkFrame:
+        """Windows Control Panel item: colorful icon + title/subtitle to the right."""
+        tile = ctk.CTkFrame(
+            parent,
+            fg_color=WIN_CONTENT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_CONTENT,
+            width=280,
+            height=64,
+        )
+        tile.grid(row=row, column=column, sticky="nsew", padx=8, pady=6)
+        tile.grid_propagate(False)
+        tile._cp_title = title  # type: ignore[attr-defined]
+        tile._cp_subtitle = subtitle  # type: ignore[attr-defined]
 
-        tiles = ctk.CTkFrame(body, fg_color="transparent")
-        tiles.pack(fill="x")
+        inner = ctk.CTkFrame(tile, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=8, pady=8)
 
-        for index, db_type in enumerate(DatabaseType):
+        badge = ctk.CTkFrame(inner, width=40, height=40, corner_radius=4, fg_color=color)
+        badge.pack(side="left", padx=(0, 10))
+        badge.pack_propagate(False)
+        ctk.CTkLabel(
+            badge,
+            text=abbrev[:2],
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color="#FFFFFF",
+        ).place(relx=0.5, rely=0.5, anchor="center")
+
+        text = ctk.CTkFrame(inner, fg_color="transparent")
+        text.pack(side="left", fill="both", expand=True)
+        ctk.CTkLabel(
+            text,
+            text=title,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=WIN_ACCENT,
+            anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            text,
+            text=subtitle,
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            text_color=WIN_MUTED,
+            anchor="w",
+            wraplength=200,
+            justify="left",
+        ).pack(anchor="w")
+
+        def on_enter(_e=None) -> None:
+            if getattr(tile, "_cp_selected", False):
+                return
+            tile.configure(fg_color=WIN_HOVER, border_color=WIN_ACCENT)
+
+        def on_leave(_e=None) -> None:
+            if getattr(tile, "_cp_selected", False):
+                tile.configure(fg_color=WIN_SELECTED, border_color=WIN_ACCENT)
+            else:
+                tile.configure(fg_color=WIN_CONTENT, border_color=WIN_CONTENT)
+
+        self._bind_click_recursive(tile, command)
+        tile.bind("<Enter>", on_enter)
+        tile.bind("<Leave>", on_leave)
+        for child in tile.winfo_children():
+            child.bind("<Enter>", on_enter)
+            child.bind("<Leave>", on_leave)
+
+        self._cp_tiles[key] = tile
+        return tile
+
+    def _build_general_tab(self, parent: ctk.CTkFrame) -> None:
+        """Control Panel home — icon grid for engines + settings applets."""
+        header = ctk.CTkFrame(parent, fg_color=WIN_CONTENT, corner_radius=0)
+        header.pack(fill="x", padx=16, pady=(14, 4))
+        ctk.CTkLabel(
+            header,
+            text="Adjust your computer's settings",
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            text_color=WIN_TEXT,
+            anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            header,
+            text="Select a database engine, then open Connection details to configure the server.",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_MUTED,
+            anchor="w",
+        ).pack(anchor="w", pady=(2, 0))
+
+        grid = ctk.CTkFrame(parent, fg_color=WIN_CONTENT, corner_radius=0)
+        grid.pack(fill="both", expand=True, padx=8, pady=(4, 0))
+        for col in range(3):
+            grid.grid_columnconfigure(col, weight=1, uniform="cp")
+
+        # Engine tiles (row 0–1 across 3 columns)
+        engines = list(DatabaseType)
+        for index, db_type in enumerate(engines):
             meta = DB_ICON_META[db_type]
-            tile = ctk.CTkFrame(
-                tiles,
-                width=ICON_TILE,
-                height=ICON_TILE + 20,
-                corner_radius=10,
-                fg_color=self.theme.c("bg_card_hover"),
-                border_width=2,
-                border_color=self.theme.c("border"),
+            tile = self._cp_icon_tile(
+                grid,
+                key=f"engine:{db_type.value}",
+                title=meta["label"],
+                subtitle=ENGINE_DESCRIPTIONS.get(db_type, meta["label"]),
+                color=meta["color"],
+                abbrev=meta["abbrev"],
+                command=lambda dt=db_type: self._on_engine_tile(dt),
+                row=index // 3,
+                column=index % 3,
             )
-            tile.grid(row=0, column=index, padx=(0, 10) if index < len(DatabaseType) - 1 else 0, sticky="n")
-            tile.pack_propagate(False)
-
-            inner = ctk.CTkFrame(tile, fg_color="transparent")
-            inner.place(relx=0.5, rely=0.5, anchor="center")
-
-            badge = self._create_icon_badge(inner, db_type, 40)
-            badge.pack(pady=(0, 6))
-
-            label = ctk.CTkLabel(inner, text=meta["label"], font=ctk.CTkFont(size=11), text_color=self.theme.c("text_primary"))
-            label.pack()
-
-            # Binding just the outer `tile` misses clicks on the badge: its
-            # child CTkLabel (the "MY"/"OR" text) is drawn on top and
-            # intercepts the click before the frame's own binding ever sees
-            # it, so the icon square itself was previously dead space. Bind
-            # every descendant instead of the four widgets guessed above.
-            self._bind_click_recursive(tile, lambda dt=db_type: self._select_db_type(dt))
-
             self._db_type_tiles[db_type.value] = tile
+            # Hidden radios keep existing select helpers working.
+            radio = ctk.CTkRadioButton(
+                parent,
+                text="",
+                variable=self._db_type_var,
+                value=db_type.value,
+                width=1,
+                height=1,
+            )
+            radio.place(x=-100, y=-100)
+            self._db_type_radios[db_type.value] = radio
+
+        # Category applets (Connection / SSH / Saved / Tools)
+        start_row = (len(engines) + 2) // 3
+        for index, (key, title, subtitle, color) in enumerate(CP_CATEGORIES):
+            abbrev = {"Connection": "CN", "SSH": "SH", "Saved": "SV", "Tools": "TL"}.get(key, "CP")
+            self._cp_icon_tile(
+                grid,
+                key=f"cat:{key}",
+                title=title,
+                subtitle=subtitle,
+                color=color,
+                abbrev=abbrev,
+                command=lambda k=key: self._show_tab(k),
+                row=start_row + index // 3,
+                column=index % 3,
+            )
+
+        # Active session strip at bottom (Control Panel detail area)
+        session = ctk.CTkFrame(
+            parent,
+            fg_color=WIN_NAV,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+        )
+        session.pack(fill="x", padx=16, pady=(8, 12))
+        self._general_session_label = ctk.CTkLabel(
+            session,
+            text="No active session.",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_MUTED,
+            anchor="w",
+            justify="left",
+        )
+        self._general_session_label.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        self._general_disconnect_btn = self._win_button(
+            session, text="Disconnect", command=self._on_disconnect, width=100
+        )
+        self._general_disconnect_btn.pack(side="right", padx=10, pady=8)
+        self._general_disconnect_btn.configure(state="disabled")
+
+    def _on_engine_tile(self, db_type: DatabaseType) -> None:
+        """Pick an engine and open its Connection details form so credentials can be entered."""
+        self._select_db_type(db_type, load_saved=False)
+        self._apply_db_type_tiles(db_type)
+        self._show_tab("Connection")
+        self._set_status(
+            f"New {DB_ICON_META[db_type]['label']} connection — enter the credentials, then click Test or OK.",
+            "info",
+        )
+        # Put the cursor in the first field once the page is visible.
+        self.after(50, self._focus_connection_form)
+
+    def _focus_connection_form(self) -> None:
+        try:
+            self.connection_name_entry.focus_set()
+        except Exception:
+            pass
 
     def _toggle_password_visibility(self) -> None:
         self._password_visible = not self._password_visible
         self.password_entry.configure(show="" if self._password_visible else "*")
-        self.password_toggle_btn.configure(text="🙈" if self._password_visible else "👁")
+        self.password_toggle_btn.configure(text="Hide" if self._password_visible else "Show")
 
     def _build_details_card(self, parent: ctk.CTkFrame) -> None:
-        body = self._section_card(parent, "Connection Details")
+        body = self._group_box(parent, "Connection details")
         body.grid_columnconfigure(1, weight=1)
 
         self._labeled_field(body, "Connection name", row=0)
         self.connection_name_entry = ctk.CTkEntry(
             body,
             height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             placeholder_text="e.g. Production PostgreSQL (auto-filled if empty)",
         )
-        self.connection_name_entry.grid(row=0, column=1, sticky="ew", padx=(12, 0), pady=6)
+        self.connection_name_entry.grid(row=0, column=1, sticky="ew", padx=(12, 0), pady=4)
 
         self._labeled_field(body, "Host", row=1)
-        host_row = ctk.CTkFrame(body, fg_color="transparent")
-        host_row.grid(row=1, column=1, sticky="ew", padx=(12, 0), pady=6)
+        host_row = ctk.CTkFrame(body, fg_color=WIN_CONTENT)
+        host_row.grid(row=1, column=1, sticky="ew", padx=(12, 0), pady=4)
         host_row.grid_columnconfigure(0, weight=1)
-        self.host_entry = ctk.CTkEntry(host_row, height=ENTRY_HEIGHT, placeholder_text="localhost")
+        self.host_entry = ctk.CTkEntry(
+            host_row,
+            height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            placeholder_text="localhost",
+        )
         self.host_entry.insert(0, "localhost")
         self.host_entry.grid(row=0, column=0, sticky="ew")
-        ctk.CTkLabel(host_row, text="Port", font=ctk.CTkFont(size=12), text_color=self.theme.c("text_muted")).grid(row=0, column=1, padx=(12, 6))
-        self.port_entry = ctk.CTkEntry(host_row, width=90, height=ENTRY_HEIGHT)
+        ctk.CTkLabel(
+            host_row,
+            text="Port",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_MUTED,
+        ).grid(row=0, column=1, padx=(12, 6))
+        self.port_entry = ctk.CTkEntry(
+            host_row,
+            width=80,
+            height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        )
         self.port_entry.insert(0, "5432")
         self.port_entry.grid(row=0, column=2)
 
         self._labeled_field(body, "DB username", row=2)
-        self.user_entry = ctk.CTkEntry(body, height=ENTRY_HEIGHT, placeholder_text="postgres")
+        self.user_entry = ctk.CTkEntry(
+            body,
+            height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            placeholder_text="postgres",
+        )
         self.user_entry.insert(0, "postgres")
-        self.user_entry.grid(row=2, column=1, sticky="ew", padx=(12, 0), pady=6)
+        self.user_entry.grid(row=2, column=1, sticky="ew", padx=(12, 0), pady=4)
 
         self._labeled_field(body, "DB password", row=3)
-        password_row = ctk.CTkFrame(body, fg_color="transparent")
-        password_row.grid(row=3, column=1, sticky="ew", padx=(12, 0), pady=6)
+        password_row = ctk.CTkFrame(body, fg_color=WIN_CONTENT)
+        password_row.grid(row=3, column=1, sticky="ew", padx=(12, 0), pady=4)
         password_row.grid_columnconfigure(0, weight=1)
-        self.password_entry = ctk.CTkEntry(password_row, height=ENTRY_HEIGHT, show="*")
-        self.password_entry.grid(row=0, column=0, sticky="ew")
-        self.password_toggle_btn = ctk.CTkButton(
+        self.password_entry = ctk.CTkEntry(
             password_row,
-            text="👁",
-            width=40,
             height=ENTRY_HEIGHT,
-            fg_color=self.theme.c("bg_elevated"),
-            hover_color=self.theme.c("bg_card_hover"),
-            text_color=self.theme.c("text_primary"),
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border"),
-            font=ctk.CTkFont(size=16),
-            command=self._toggle_password_visibility,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            show="*",
+        )
+        self.password_entry.grid(row=0, column=0, sticky="ew")
+        self.password_toggle_btn = self._win_button(
+            password_row, text="Show", command=self._toggle_password_visibility, width=56
         )
         self.password_toggle_btn.grid(row=0, column=1, padx=(8, 0))
 
         self._labeled_field(body, "Db name", row=4)
-        self.database_entry = ctk.CTkEntry(body, height=ENTRY_HEIGHT, placeholder_text="Default per engine")
-        self.database_entry.grid(row=4, column=1, sticky="ew", padx=(12, 0), pady=6)
+        self.database_entry = ctk.CTkEntry(
+            body,
+            height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            placeholder_text="Default per engine",
+        )
+        self.database_entry.grid(row=4, column=1, sticky="ew", padx=(12, 0), pady=4)
 
         self.auth_db_label = ctk.CTkLabel(
             body,
             text="Auth database",
-            font=ctk.CTkFont(size=12),
-            text_color=self.theme.c("text_primary"),
-            width=168,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            width=130,
             anchor="w",
         )
-        self.auth_db_label.grid(row=5, column=0, sticky="w", pady=6)
+        self.auth_db_label.grid(row=5, column=0, sticky="w", pady=4)
         self.auth_database_entry = ctk.CTkEntry(
             body,
             height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             placeholder_text="Leave blank to use admin",
         )
-        self.auth_database_entry.grid(row=5, column=1, sticky="ew", padx=(12, 0), pady=6)
+        self.auth_database_entry.grid(row=5, column=1, sticky="ew", padx=(12, 0), pady=4)
 
         self.engine_label = ctk.CTkLabel(
             body,
             text="Engine: PostgreSQL",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=self.theme.c("primary"),
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=WIN_TEXT,
             anchor="w",
         )
         self.engine_label.grid(row=6, column=0, columnspan=2, sticky="w", pady=(10, 0))
@@ -643,8 +1069,8 @@ class ConnectionPanel(ctk.CTkFrame):
         self.hint_label = ctk.CTkLabel(
             body,
             text="",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            text_color=WIN_MUTED,
             wraplength=560,
             justify="left",
         )
@@ -652,7 +1078,7 @@ class ConnectionPanel(ctk.CTkFrame):
         self.after_idle(self._style_inputs)
 
     def _build_linux_access_card(self, parent: ctk.CTkFrame) -> None:
-        body = self._section_card(parent, "Linux Server Access (SSH)")
+        body = self._group_box(parent, "Linux server access (SSH)")
         body.grid_columnconfigure(0, weight=1)
 
         self.ssh_enabled_var = ctk.BooleanVar(value=False)
@@ -661,16 +1087,16 @@ class ConnectionPanel(ctk.CTkFrame):
             text="Connect through Linux server using SSH tunnel",
             variable=self.ssh_enabled_var,
             command=self._sync_ssh_fields,
-            font=ctk.CTkFont(size=13),
-            text_color=self.theme.c("text_primary"),
-            fg_color=self.theme.c("primary"),
-            hover_color=self.theme.c("primary_hover"),
-            border_color=self.theme.c("border"),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            fg_color="#0078D7",
+            hover_color="#005A9E",
+            border_color=WIN_BORDER,
+            checkmark_color=WIN_CONTENT,
         )
         self.ssh_enabled_cb.grid(row=0, column=0, sticky="w", pady=(0, 6))
 
-        # All SSH inputs live in this frame so they can be shown/hidden together.
-        self._ssh_fields_frame = ctk.CTkFrame(body, fg_color="transparent")
+        self._ssh_fields_frame = ctk.CTkFrame(body, fg_color=WIN_CONTENT)
         self._ssh_fields_frame.grid(row=1, column=0, sticky="ew")
         self._ssh_fields_frame.grid_columnconfigure(1, weight=1)
 
@@ -678,39 +1104,63 @@ class ConnectionPanel(ctk.CTkFrame):
         self.ssh_host_entry = ctk.CTkEntry(
             self._ssh_fields_frame,
             height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             placeholder_text="Same as database host if left blank",
         )
-        self.ssh_host_entry.grid(row=0, column=1, sticky="ew", padx=(12, 0), pady=6)
+        self.ssh_host_entry.grid(row=0, column=1, sticky="ew", padx=(12, 0), pady=4)
 
         self._labeled_field(self._ssh_fields_frame, "SSH port", row=1)
-        self.ssh_port_entry = ctk.CTkEntry(self._ssh_fields_frame, width=90, height=ENTRY_HEIGHT)
+        self.ssh_port_entry = ctk.CTkEntry(
+            self._ssh_fields_frame,
+            width=80,
+            height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        )
         self.ssh_port_entry.insert(0, "22")
-        self.ssh_port_entry.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=6)
+        self.ssh_port_entry.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=4)
 
         self._labeled_field(self._ssh_fields_frame, "Linux username", row=2)
         self.linux_user_entry = ctk.CTkEntry(
-            self._ssh_fields_frame, height=ENTRY_HEIGHT, placeholder_text="e.g. ubuntu, root, techadmin"
+            self._ssh_fields_frame,
+            height=ENTRY_HEIGHT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            placeholder_text="e.g. ubuntu, root, techadmin",
         )
-        self.linux_user_entry.grid(row=2, column=1, sticky="ew", padx=(12, 0), pady=6)
+        self.linux_user_entry.grid(row=2, column=1, sticky="ew", padx=(12, 0), pady=4)
 
         self._labeled_field(self._ssh_fields_frame, "Linux password", row=3)
-        linux_pw_row = ctk.CTkFrame(self._ssh_fields_frame, fg_color="transparent")
-        linux_pw_row.grid(row=3, column=1, sticky="ew", padx=(12, 0), pady=6)
+        linux_pw_row = ctk.CTkFrame(self._ssh_fields_frame, fg_color=WIN_CONTENT)
+        linux_pw_row.grid(row=3, column=1, sticky="ew", padx=(12, 0), pady=4)
         linux_pw_row.grid_columnconfigure(0, weight=1)
-        self.linux_password_entry = ctk.CTkEntry(linux_pw_row, height=ENTRY_HEIGHT, show="*")
-        self.linux_password_entry.grid(row=0, column=0, sticky="ew")
-        self.linux_password_toggle_btn = ctk.CTkButton(
+        self.linux_password_entry = ctk.CTkEntry(
             linux_pw_row,
-            text="👁",
-            width=40,
             height=ENTRY_HEIGHT,
-            fg_color=self.theme.c("bg_elevated"),
-            hover_color=self.theme.c("bg_card_hover"),
-            text_color=self.theme.c("text_primary"),
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border"),
-            font=ctk.CTkFont(size=16),
-            command=self._toggle_linux_password_visibility,
+            border_color=WIN_BORDER,
+            fg_color=WIN_CONTENT,
+            text_color=WIN_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            show="*",
+        )
+        self.linux_password_entry.grid(row=0, column=0, sticky="ew")
+        self.linux_password_toggle_btn = self._win_button(
+            linux_pw_row, text="Show", command=self._toggle_linux_password_visibility, width=56
         )
         self.linux_password_toggle_btn.grid(row=0, column=1, padx=(8, 0))
 
@@ -718,10 +1168,10 @@ class ConnectionPanel(ctk.CTkFrame):
             self._ssh_fields_frame,
             text=(
                 "Use the Linux login for the machine where the database runs. "
-                "The app opens an SSH tunnel, then connects with the DB username/password below."
+                "The app opens an SSH tunnel, then connects with the DB username/password."
             ),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            text_color=WIN_MUTED,
             wraplength=560,
             justify="left",
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
@@ -735,11 +1185,108 @@ class ConnectionPanel(ctk.CTkFrame):
         )
         self._sync_ssh_fields()
 
+    def _build_saved_tab(self, parent: ctk.CTkFrame) -> None:
+        """Windows ListView-style saved profiles (single outer border, clean rows)."""
+        body = self._group_box(parent, "Saved connections")
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(1, weight=1)
+
+        # Column header (like Windows Details view)
+        header = ctk.CTkFrame(
+            body,
+            fg_color="#F5F5F5",
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+            height=26,
+        )
+        header.grid(row=0, column=0, sticky="ew")
+        header.grid_propagate(False)
+        header.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            header,
+            text="Name",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            anchor="w",
+            width=220,
+        ).grid(row=0, column=0, sticky="w", padx=(8, 0), pady=3)
+        ctk.CTkLabel(
+            header,
+            text="Type",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            anchor="w",
+            width=100,
+        ).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=3)
+        ctk.CTkLabel(
+            header,
+            text="Host",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            anchor="w",
+            width=160,
+        ).grid(row=0, column=2, sticky="w", padx=(8, 8), pady=3)
+
+        # Single bordered list host — rows inside have no side borders (avoids double lines).
+        list_host = ctk.CTkFrame(
+            body,
+            fg_color=WIN_CONTENT,
+            corner_radius=0,
+            border_width=1,
+            border_color=WIN_BORDER,
+        )
+        list_host.grid(row=1, column=0, sticky="nsew", pady=(0, 0))
+        list_host.grid_columnconfigure(0, weight=1)
+        list_host.grid_rowconfigure(0, weight=1)
+
+        self.saved_list = themed_scrollable_frame(list_host, self.theme, height=240)
+        try:
+            self.saved_list.configure(
+                fg_color=WIN_CONTENT,
+                corner_radius=0,
+                border_width=0,
+            )
+        except Exception:
+            pass
+        self.saved_list.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
+
+        actions = ctk.CTkFrame(body, fg_color=WIN_CONTENT)
+        actions.grid(row=2, column=0, sticky="e", pady=(10, 0))
+        self._win_button(actions, text="New", command=self._new_connection, width=88).pack(
+            side="left", padx=(0, 6)
+        )
+        self._saved_delete_btn = self._win_button(
+            actions, text="Delete", command=self._remove_saved, width=88
+        )
+        self._saved_delete_btn.pack(side="left")
+
+    def _build_tools_tab(self, parent: ctk.CTkFrame) -> None:
+        body = self._group_box(parent, "Tools")
+        ctk.CTkLabel(
+            body,
+            text=(
+                "OK — Connect to the selected server.\n"
+                "Cancel — Disconnect the active session, or clear a new form.\n"
+                "Apply — Save the current connection profile.\n"
+                "Help — Test the connection without opening a session.\n\n"
+                "Use General to pick the database engine, Connection for host and "
+                "credentials, SSH for a Linux tunnel, and Saved to open a profile."
+            ),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            justify="left",
+            anchor="nw",
+        ).pack(anchor="w", fill="x")
+        self._win_button(body, text="Test connection now", command=self._on_test, width=150).pack(
+            anchor="w", pady=(12, 0)
+        )
+
     def _toggle_linux_password_visibility(self) -> None:
         self._linux_password_visible = not self._linux_password_visible
         self.linux_password_entry.configure(show="" if self._linux_password_visible else "*")
         self.linux_password_toggle_btn.configure(
-            text="🙈" if self._linux_password_visible else "👁"
+            text="Hide" if self._linux_password_visible else "Show"
         )
 
     def _sync_ssh_fields(self) -> None:
@@ -794,11 +1341,11 @@ class ConnectionPanel(ctk.CTkFrame):
         ctk.CTkLabel(
             parent,
             text=text,
-            font=ctk.CTkFont(size=12),
-            text_color=self.theme.c("text_primary"),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
             width=130,
             anchor="w",
-        ).grid(row=row, column=0, sticky="w", pady=6)
+        ).grid(row=row, column=0, sticky="w", pady=4)
 
     def _find_saved_for_type(self, db_type: DatabaseType) -> SavedServer | None:
         for server in load_saved_servers():
@@ -807,24 +1354,27 @@ class ConnectionPanel(ctk.CTkFrame):
         return None
 
     def _apply_db_type_tiles(self, db_type: DatabaseType) -> None:
-        """Highlight the active engine tile — every tile stays visible in its
-        original position (PostgreSQL, MySQL, MongoDB, MSSQL, Oracle, all in
-        one row) so you can switch engines directly from any saved
-        connection or "New <Engine>" view. This used to hide every
-        non-active tile (grid_remove()) and re-grid only the selected one to
-        column 0, which meant the moment you picked or loaded any engine,
-        every other tile vanished and you had no way back to them except the
-        sidebar's separate "+ Engine" links.
-        """
-        accent = DB_ICON_META[db_type]["color"]
+        """Keep radio + Control Panel engine tile selection in sync."""
+        self._db_type_var.set(db_type.value)
+        radio = self._db_type_radios.get(db_type.value)
+        if radio is not None:
+            try:
+                radio.select()
+            except Exception:
+                pass
         for value, tile in self._db_type_tiles.items():
-            if value == db_type.value:
-                tile.configure(border_color=accent, fg_color=self.theme.c("primary_muted"))
-            else:
-                tile.configure(
-                    border_color=self.theme.c("border"),
-                    fg_color=self.theme.c("bg_card_hover"),
-                )
+            selected = value == db_type.value
+            try:
+                tile._cp_selected = selected  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            try:
+                if selected:
+                    tile.configure(fg_color=WIN_SELECTED, border_color=WIN_ACCENT)
+                else:
+                    tile.configure(fg_color=WIN_CONTENT, border_color=WIN_CONTENT)
+            except Exception:
+                pass
 
     def _select_db_type(
         self,
@@ -919,7 +1469,7 @@ class ConnectionPanel(ctk.CTkFrame):
             self.hint_label.configure(text=hints.get(db_type, ""))
 
     def _refresh_saved_list(self) -> None:
-        if not SHOW_SAVED_CONNECTIONS_SIDEBAR:
+        if not hasattr(self, "saved_list") or self.saved_list is None:
             return
         for widget in self.saved_list.winfo_children():
             widget.destroy()
@@ -929,9 +1479,9 @@ class ConnectionPanel(ctk.CTkFrame):
         if not servers:
             ctk.CTkLabel(
                 self.saved_list,
-                text="No saved connections yet.\nFill the form and click Save.",
-                font=ctk.CTkFont(size=12),
-                text_color=self._sidebar_muted(),
+                text="No saved connections yet.\nFill Connection details and click Apply.",
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                text_color=WIN_MUTED,
                 justify="left",
             ).pack(anchor="w", padx=8, pady=8)
             self._adjust_saved_list_height(0, 0)
@@ -960,8 +1510,8 @@ class ConnectionPanel(ctk.CTkFrame):
             ctk.CTkLabel(
                 self.saved_list,
                 text="No connections in this category.\nTry another filter or save a new profile.",
-                font=ctk.CTkFont(size=12),
-                text_color=self._sidebar_muted(),
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                text_color=WIN_MUTED,
                 justify="left",
             ).pack(anchor="w", padx=8, pady=8)
             self._adjust_saved_list_height(0, 0)
@@ -971,63 +1521,95 @@ class ConnectionPanel(ctk.CTkFrame):
 
     def _adjust_saved_list_height(self, count: int, header_count: int = 0) -> None:
         """Size the saved-list scroll area to hug server rows (cap height when many)."""
-        row_height = 58
-        header_height = 28
-        max_rows = 6
+        row_height = 37  # 36px row + 1px separator
+        header_height = 25
+        max_rows = 8
         if count <= 0:
-            height = 72
+            height = 80
         else:
-            total = count * row_height + header_count * header_height + 8
-            height = min(total, max_rows * row_height + header_count * header_height + 8)
-        self.saved_list.configure(height=height)
+            total = count * row_height + header_count * header_height + 4
+            height = min(total, max_rows * row_height + header_count * header_height + 4)
+        try:
+            self.saved_list.configure(height=height)
+        except Exception:
+            pass
 
     def update_session(self, connection: ConnectionResult | None) -> None:
         """Show or hide the active-session strip when connected."""
-        if not SHOW_SAVED_CONNECTIONS_SIDEBAR:
-            bar = getattr(self, "_main_session_bar", None)
-            label = getattr(self, "_main_session_label", None)
-            btn = getattr(self, "_main_disconnect_btn", None)
-            if not bar or not label or not btn:
-                return
+        self._active_session = connection
+        general_label = getattr(self, "_general_session_label", None)
+        general_btn = getattr(self, "_general_disconnect_btn", None)
+        if general_label is not None:
             if connection:
-                label.configure(
+                general_label.configure(
+                    text=(
+                        f"Connected: {connection.name} · "
+                        f"{connection.db_type.value.upper()} · "
+                        f"{connection.host}:{connection.port}"
+                    ),
+                    text_color=WIN_TEXT,
+                )
+                if general_btn is not None:
+                    general_btn.configure(state="normal")
+            else:
+                general_label.configure(text="No active session.", text_color=WIN_MUTED)
+                if general_btn is not None:
+                    general_btn.configure(state="disabled")
+
+        if SHOW_SAVED_CONNECTIONS_SIDEBAR:
+            if connection:
+                self._session_label.configure(
                     text=(
                         f"Active session: {connection.name} · "
                         f"{connection.db_type.value.upper()} · "
                         f"{connection.host}:{connection.port}"
                     ),
                 )
-                bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-                btn.configure(state="normal")
+                if not self._session_frame.winfo_manager():
+                    self._session_frame.pack(
+                        fill="x",
+                        padx=16,
+                        pady=(6, 0),
+                        before=self._actions_footer,
+                    )
+                self._disconnect_btn.configure(state="normal")
             else:
-                bar.grid_remove()
-                btn.configure(state="disabled")
-            return
-
-        if connection:
-            self._session_label.configure(
-                text=(
-                    f"Active session: {connection.name} · "
-                    f"{connection.db_type.value.upper()} · "
-                    f"{connection.host}:{connection.port}"
-                ),
-            )
-            if not self._session_frame.winfo_manager():
-                self._session_frame.pack(
-                    fill="x",
-                    padx=16,
-                    pady=(6, 0),
-                    before=self._actions_footer,
-                )
-            self._disconnect_btn.configure(state="normal")
-        else:
-            self._session_frame.pack_forget()
-            self._disconnect_btn.configure(state="disabled")
+                self._session_frame.pack_forget()
+                self._disconnect_btn.configure(state="disabled")
 
     def _on_disconnect(self) -> None:
+        session = self._active_session
+        name = ""
+        host = ""
+        port = ""
+        if session is not None:
+            name = (session.saved_name or session.name or "").strip()
+            host = str(session.host or "")
+            port = str(session.port or "")
         if self.disconnect_callback:
             self.disconnect_callback()
         self._set_status("Disconnected. No active session.", "warning")
+        if not name and not host:
+            return
+        try:
+            from desktop.overlay import alert
+
+            label = name or "server"
+            endpoint = f"{host}:{port}" if host else ""
+            message = f"Disconnected from '{label}'."
+            if endpoint:
+                message += f"\nHost: {endpoint}"
+            message += "\n\nThe active session has been closed successfully."
+            alert(
+                self.winfo_toplevel(),
+                self.theme,
+                title="Disconnected from the server successfully",
+                message=message,
+                height=280,
+                disconnect=True,
+            )
+        except Exception:
+            pass
 
     def _wire_saved_item(self, widget, server: SavedServer, *, root: bool = False) -> None:
         """Make every part of a saved-connection row respond to a single click."""
@@ -1046,7 +1628,7 @@ class ConnectionPanel(ctk.CTkFrame):
         if root:
             def on_enter(_event=None) -> None:
                 if self._selected_saved != server.name:
-                    widget.configure(fg_color=self._sidebar_hover())
+                    widget.configure(fg_color=WIN_HOVER)
 
             def on_leave(_event=None) -> None:
                 self._highlight_saved_selection()
@@ -1059,7 +1641,17 @@ class ConnectionPanel(ctk.CTkFrame):
 
     def _highlight_saved_selection(self) -> None:
         for name, item in self._saved_list_buttons.items():
-            item.configure(fg_color=self.theme.c("primary") if name == self._selected_saved else self._sidebar_item_bg())
+            active = name == self._selected_saved
+            item.configure(fg_color=WIN_ACCENT if active else WIN_CONTENT)
+            fg = "#FFFFFF" if active else WIN_TEXT
+            muted = "#E5F1FB" if active else WIN_MUTED
+            for attr, color in (("_name_lbl", fg), ("_type_lbl", fg), ("_host_lbl", muted)):
+                lbl = getattr(item, attr, None)
+                if lbl is not None:
+                    try:
+                        lbl.configure(text_color=color)
+                    except Exception:
+                        pass
 
     def _default_new_db_type(self) -> DatabaseType:
         """Prefer the Servers sub-nav engine; fall back to PostgreSQL."""
@@ -1091,32 +1683,26 @@ class ConnectionPanel(ctk.CTkFrame):
         self.update_idletasks()
         self._fill_form(server)
         self._sync_action_buttons()
+        if hasattr(self, "_show_tab"):
+            self._show_tab("Connection")
         self._set_status(
             f"Loaded '{server.name}' ({DB_ICON_META[DatabaseType(server.db_type)]['label']}).",
             "info",
         )
 
     def _sync_action_buttons(self) -> None:
-        """Saved profile → Connect + Delete; new/engine form → Test + Save + Connect."""
-        if not hasattr(self, "test_btn"):
+        """Windows footer stays fixed: OK / Cancel / Apply / Help.
+
+        Delete is available on the Saved tab when a profile is selected.
+        """
+        if not hasattr(self, "save_btn"):
             return
         saved_mode = bool(self._selected_saved)
-        if saved_mode:
-            self.test_btn.pack_forget()
-            self.save_btn.pack_forget()
-            self.connect_btn.pack_forget()
-            self.delete_btn.pack_forget()
-            # Connect first (left), Delete second (right).
-            self.connect_btn.pack(side="left", padx=(0, 12))
-            self.delete_btn.pack(side="left")
-        else:
-            self.delete_btn.pack_forget()
-            if not self.test_btn.winfo_manager():
-                self.test_btn.pack(side="left", padx=(0, 12), before=self.connect_btn)
-            if not self.save_btn.winfo_manager():
-                self.save_btn.pack(side="left", padx=(0, 12), before=self.connect_btn)
-            if not self.connect_btn.winfo_manager():
-                self.connect_btn.pack(side="left")
+        delete_btn = getattr(self, "_saved_delete_btn", None) or getattr(self, "delete_btn", None)
+        if delete_btn is not None:
+            delete_btn.configure(state="normal" if saved_mode else "disabled")
+        # Apply stays enabled so users can save new or existing profiles.
+        self.save_btn.configure(state="normal")
 
     def _auth_database_value(self) -> str | None:
         """Blank Auth database means authenticate against admin."""
@@ -1274,10 +1860,10 @@ class ConnectionPanel(ctk.CTkFrame):
 
     def _set_status(self, message: str, level: str = "info") -> None:
         colors = {
-            "info": (self.theme.c("text_muted"), self.theme.c("bg_elevated")),
-            "warning": (self.theme.c("warning"), self.theme.c("warning_muted")),
-            "error": (self.theme.c("error"), self.theme.c("error_muted")),
-            "success": (self.theme.c("success"), self.theme.c("success_muted")),
+            "info": (WIN_MUTED, WIN_CONTENT),
+            "warning": ("#9A5B00", "#FFF4CE"),
+            "error": ("#C50F1F", "#FDE7E9"),
+            "success": ("#107C10", "#DFF6DD"),
         }
         text_color, bg = colors.get(level, colors["info"])
         self.status_indicator.configure(text_color=text_color)
@@ -1289,10 +1875,16 @@ class ConnectionPanel(ctk.CTkFrame):
         self._connecting = connecting
         busy = testing or connecting
         state = "disabled" if busy else "normal"
-        self.test_btn.configure(state=state, text="Testing..." if testing else "Test Connection")
+        self.test_btn.configure(state=state, text="Testing..." if testing else "Test")
         self.save_btn.configure(state=state)
         self.delete_btn.configure(state=state)
-        self.connect_btn.configure(state=state, text="Connecting..." if connecting else "Connect")
+        cancel = getattr(self, "cancel_btn", None)
+        if cancel is not None:
+            cancel.configure(state=state)
+        self.connect_btn.configure(state=state, text="Connecting..." if connecting else "OK")
+        saved_delete = getattr(self, "_saved_delete_btn", None)
+        if saved_delete is not None:
+            saved_delete.configure(state=state if self._selected_saved else "disabled")
 
     def _ensure_connection_name(self) -> None:
         if self._get_connection_name():
@@ -1415,14 +2007,55 @@ class ConnectionPanel(ctk.CTkFrame):
             self._set_status("Connected successfully", "success")
             if message and message.strip() != "Connected successfully":
                 self._log(message, "INFO")
+            established = True
             if on_success_connect:
                 self._persist_current_connection()
                 connection.saved_name = self._selected_saved
                 self._log(f"Connected to {connection.name}", "SUCCESS")
                 if self.on_connect_success:
-                    self.on_connect_success(connection)
+                    result = self.on_connect_success(connection)
+                    if result is False:
+                        established = False
+            if established:
+                try:
+                    from desktop.overlay import alert
+
+                    detail = (message or "").strip() or "Connected successfully."
+                    alert(
+                        self.winfo_toplevel(),
+                        self.theme,
+                        title="Connected to the server successfully",
+                        message=(
+                            f"Connected to '{connection.name}'.\n"
+                            f"Host: {connection.host}:{connection.port}\n\n"
+                            f"{detail}"
+                        ),
+                        height=300,
+                        success=True,
+                    )
+                except Exception:
+                    pass
         else:
-            self._set_status(message, "error")
+            detail = (message or "").strip() or "The server did not accept the connection."
+            self._set_status(detail, "error")
+            self._log(detail, "ERROR")
+            try:
+                from desktop.overlay import alert
+
+                root = self.winfo_toplevel()
+                alert(
+                    root,
+                    self.theme,
+                    title="Server is not connecting",
+                    message=(
+                        f"Connection to '{connection.name}' failed.\n"
+                        f"Host: {connection.host}:{connection.port}\n\n"
+                        f"{detail}"
+                    ),
+                    height=340,
+                )
+            except Exception:
+                pass
             if host_key_error is not None:
                 from desktop.ssh_host_trust import maybe_offer_host_key_trust
 
@@ -1437,28 +2070,23 @@ class ConnectionPanel(ctk.CTkFrame):
             widget = getattr(self, name, None)
             if widget is not None:
                 widget.configure(
-                    fg_color=self.theme.c("bg_input"),
-                    border_color=self.theme.c("border"),
-                    text_color=self.theme.c("text_primary"),
+                    fg_color=WIN_CONTENT,
+                    border_color=WIN_BORDER,
+                    text_color=WIN_TEXT,
+                    corner_radius=0,
                 )
         # Re-apply SSH show/hide after theme styling so fields stay in sync.
         if hasattr(self, "ssh_enabled_var"):
             self._sync_ssh_fields()
 
     def apply_theme(self, theme: ThemeManager) -> None:
-        """Re-apply theme tokens after light/dark toggle."""
+        """Servers page keeps Windows System Configuration chrome (light)."""
         self.theme = theme
-        self.configure(fg_color=theme.c("bg_content"))
-        scroll = getattr(self, "_form_scroll", None)
-        if scroll is not None:
-            try:
-                scroll.configure(**theme.scroll_kwargs())
-            except Exception:
-                pass
+        self.configure(fg_color=WIN_BG)
         saved = getattr(self, "saved_list", None)
         if saved is not None:
             try:
-                saved.configure(**theme.scroll_kwargs())
+                saved.configure(fg_color=WIN_CONTENT)
             except Exception:
                 pass
         self._refresh_saved_list()

@@ -56,18 +56,14 @@ class BaseView(ctk.CTkFrame):
                 pass
 
     def card_frame(self, parent: ctk.CTkFrame | None = None) -> ctk.CTkFrame:
-        """Styled card container matching the enterprise theme.
-
-        DEPRECATED (UI consolidation, docs/ui_plan.md §8): use
-        design_system.glass_surface / elevated_card instead.
-        """
+        """Windows 10 flat surface (1px border, square corners)."""
         target = parent or self
         return ctk.CTkFrame(
             target,
-            corner_radius=self.theme.radius("lg"),
-            fg_color=self.theme.c("bg_glass") if not self.theme.is_light else self.theme.c("bg_card"),
+            corner_radius=0,
+            fg_color=self.theme.c("bg_dialog"),
             border_width=1,
-            border_color=self.theme.c("border"),
+            border_color=self.theme.c("border_group"),
         )
 
     def create_connection_context(self, parent: ctk.CTkFrame | None = None) -> ctk.CTkFrame | None:

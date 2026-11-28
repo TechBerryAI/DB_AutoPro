@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Callable
 
@@ -20,8 +21,9 @@ from desktop.classic_workspace.tree_model import (
     server_children_skeleton,
 )
 from desktop.connection import ConnectionResult
-from desktop.connection_store import SavedServer, load_saved_servers
+from desktop.connection_store import SavedServer, load_saved_servers, remove_server
 from desktop.lucide_icons import lucide_pil_image
+from desktop.overlay import alert, confirm
 from desktop.theme import ThemeManager
 
 # Text fallbacks when a Lucide asset is unavailable.
@@ -104,6 +106,7 @@ class ObjectExplorer(ctk.CTkFrame):
         on_navigate: Callable[[str], None] | None = None,
         on_sign_out: Callable[[], None] | None = None,
         on_refresh_request: Callable[[], None] | None = None,
+        on_saved_servers_changed: Callable[[str | None], None] | None = None,
         on_new_query: Callable[[], None] | None = None,
         **kwargs,
     ) -> None:
@@ -117,6 +120,7 @@ class ObjectExplorer(ctk.CTkFrame):
         self.on_navigate = on_navigate
         self.on_sign_out = on_sign_out
         self.on_refresh_request = on_refresh_request
+        self.on_saved_servers_changed = on_saved_servers_changed
         self.on_new_query = on_new_query
         self._nodes: dict[str, TreeNodeData] = {}
         self._servers: dict[str, SavedServer] = {}
@@ -126,7 +130,8 @@ class ObjectExplorer(ctk.CTkFrame):
         self._build()
         self.after(100, self._drain_pending)
 
-    def _photo(self, name: str, *, size: int = 14) -> ImageTk.PhotoImage | None:
+    def _photo(self, name: str, *, size: int | None = None) -> ImageTk.PhotoImage | None:
+        size = size or getattr(self, "_icon_px", 16)
         color = cx(self.theme, "text_secondary")
         key = f"{name}:{color}:{size}"
         cached = self._icon_cache.get(key)
@@ -143,69 +148,82 @@ class ObjectExplorer(ctk.CTkFrame):
             return None
 
     def _build(self) -> None:
-        hdr = ctk.CTkFrame(self, fg_color=cx(self.theme, "header_bar"), corner_radius=0, height=28)
+        # DPI-aware metrics: row height + icon size follow the real font line height,
+        # so Segoe UI descenders (g, p, y) are never clipped on scaled displays.
+        self._font_regular = tkfont.Font(family="Segoe UI", size=9)
+        self._font_bold = tkfont.Font(family="Segoe UI", size=9, weight="bold")
+        linespace = int(self._font_regular.metrics("linespace"))
+        self._row_height = max(24, linespace + 10)
+        self._icon_px = max(16, min(24, linespace + 2))
+        self._indent = max(18, linespace + 6)
+
+        hdr = ctk.CTkFrame(self, fg_color=cx(self.theme, "header_bar"), corner_radius=0, height=26)
         hdr.pack(fill="x")
         hdr.pack_propagate(False)
-        ctk.CTkLabel(
+        # Plain tk.Label: crisp text on the solid accent bar (no CTk canvas patch).
+        tk.Label(
             hdr,
             text="Object Explorer",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            text_color=cx(self.theme, "header_text"),
+            font=self._font_bold,
+            fg=cx(self.theme, "header_text"),
+            bg=cx(self.theme, "header_bar"),
             anchor="w",
-        ).pack(side="left", padx=10, pady=0)
+            bd=0,
+        ).pack(side="left", padx=8, pady=0)
 
-        filter_row = ctk.CTkFrame(self, fg_color=cx(self.theme, "bg_card"), corner_radius=0, height=36)
+        filter_row = ctk.CTkFrame(self, fg_color=cx(self.theme, "bg_card"), corner_radius=0, height=34)
         filter_row.pack(fill="x")
         filter_row.pack_propagate(False)
 
+        # Windows 10 search box: square, 1px #7A7A7A border, white fill.
         search_wrap = ctk.CTkFrame(
             filter_row,
             fg_color=cx(self.theme, "bg_input"),
-            corner_radius=3,
+            corner_radius=0,
             border_width=1,
-            border_color=cx(self.theme, "border"),
-            height=26,
+            border_color="#7A7A7A",
+            height=24,
         )
-        search_wrap.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=5)
+        search_wrap.pack(side="left", fill="x", expand=True, padx=(6, 4), pady=5)
         search_wrap.pack_propagate(False)
 
         ctk.CTkLabel(
             search_wrap,
             text="⌕",
             width=18,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-            text_color=cx(self.theme, "text_muted"),
-        ).pack(side="left", padx=(6, 0))
+            font=self.theme.font(10),
+            text_color=cx(self.theme, "text_secondary"),
+        ).pack(side="left", padx=(4, 0))
 
         self._filter = ctk.CTkEntry(
             search_wrap,
-            height=22,
+            height=20,
             corner_radius=0,
             border_width=0,
             fg_color=cx(self.theme, "bg_input"),
             text_color=cx(self.theme, "text_primary"),
-            placeholder_text_color=cx(self.theme, "text_muted"),
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            placeholder_text_color=cx(self.theme, "text_secondary"),
+            font=self.theme.font(9),
             placeholder_text="Search servers, databases…",
             textvariable=self._filter_var,
         )
-        self._filter.pack(side="left", fill="both", expand=True, padx=(2, 6), pady=2)
+        self._filter.pack(side="left", fill="both", expand=True, padx=(2, 4), pady=1)
         self._filter.bind("<KeyRelease>", lambda _e: self._apply_filter())
 
         ctk.CTkButton(
             filter_row,
             text="↻",
-            width=28,
-            height=26,
-            corner_radius=3,
+            width=26,
+            height=24,
+            corner_radius=0,
             fg_color=cx(self.theme, "bg_elevated"),
-            hover_color=cx(self.theme, "bg_card_hover"),
+            hover_color=cx(self.theme, "primary_muted"),
             border_width=1,
-            border_color=cx(self.theme, "border"),
-            text_color=cx(self.theme, "text_secondary"),
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            border_color="#ADADAD",
+            text_color=cx(self.theme, "text_primary"),
+            font=self.theme.font(10),
             command=self.reload,
-        ).pack(side="right", padx=(0, 8), pady=5)
+        ).pack(side="right", padx=(0, 6), pady=5)
 
         sel = cx(self.theme, "bg_selection")
         style = ttk.Style()
@@ -220,48 +238,71 @@ class ObjectExplorer(ctk.CTkFrame):
             fieldbackground=cx(self.theme, "bg_input"),
             borderwidth=0,
             relief="flat",
-            rowheight=24,
-            font=("Segoe UI", 10),
-            indent=18,
+            rowheight=self._row_height,
+            font=self._font_regular,
+            indent=self._indent,
             focuscolor=sel,
+            lightcolor=cx(self.theme, "bg_input"),
+            darkcolor=cx(self.theme, "bg_input"),
+            bordercolor=cx(self.theme, "bg_input"),
         )
         style.configure(
             "Classic.Treeview.Heading",
             background=cx(self.theme, "bg_elevated"),
             foreground=cx(self.theme, "text_secondary"),
-            font=("Segoe UI", 9, "bold"),
+            font=self._font_bold,
         )
+        # Windows hover (#E5F3FF) / selected (#CCE8FF) rows; text stays black.
         style.map(
             "Classic.Treeview",
             background=[("selected", sel)],
             foreground=[("selected", cx(self.theme, "text_primary"))],
         )
-        # Darker expand/collapse chevrons so hierarchy reads clearly.
+        # Windows tree chevrons.
         try:
             style.configure(
                 "Classic.Treeview",
-                indicatorforeground=cx(self.theme, "tree_guide"),
+                indicatorforeground=cx(self.theme, "text_secondary"),
                 indicatorbackground=cx(self.theme, "bg_input"),
             )
         except Exception:
             pass
+        # Windows 10 flat scrollbar: #F0F0F0 track, #CDCDCD thumb.
         style.configure(
             "Classic.Vertical.TScrollbar",
             gripcount=0,
-            background=cx(self.theme, "bg_elevated"),
-            troughcolor=cx(self.theme, "bg_input"),
-            bordercolor=cx(self.theme, "border_subtle"),
-            arrowcolor=cx(self.theme, "text_muted"),
-            arrowsize=12,
+            background=cx(self.theme, "scroll_thumb"),
+            troughcolor=cx(self.theme, "scroll_trough"),
+            bordercolor=cx(self.theme, "scroll_trough"),
+            lightcolor=cx(self.theme, "scroll_thumb"),
+            darkcolor=cx(self.theme, "scroll_thumb"),
+            arrowcolor=cx(self.theme, "scroll_arrow"),
+            arrowsize=max(14, self._icon_px - 2),
+            relief="flat",
+        )
+        style.map(
+            "Classic.Vertical.TScrollbar",
+            background=[
+                ("pressed", cx(self.theme, "scroll_thumb_pressed")),
+                ("active", cx(self.theme, "scroll_thumb_active")),
+            ],
+            lightcolor=[
+                ("pressed", cx(self.theme, "scroll_thumb_pressed")),
+                ("active", cx(self.theme, "scroll_thumb_active")),
+            ],
+            darkcolor=[
+                ("pressed", cx(self.theme, "scroll_thumb_pressed")),
+                ("active", cx(self.theme, "scroll_thumb_active")),
+            ],
         )
 
         host = tk.Frame(
             self,
             bg=cx(self.theme, "bg_input"),
             highlightthickness=1,
-            highlightbackground=cx(self.theme, "border_subtle"),
+            highlightbackground=cx(self.theme, "border"),
         )
-        host.pack(fill="both", expand=True, padx=0, pady=(2, 0))
+        host.pack(fill="both", expand=True, padx=6, pady=(2, 6))
         self.tree = ttk.Treeview(
             host,
             show="tree",
@@ -271,27 +312,28 @@ class ObjectExplorer(ctk.CTkFrame):
         vsb = ttk.Scrollbar(host, orient="vertical", command=self.tree.yview, style="Classic.Vertical.TScrollbar")
         self.tree.configure(yscrollcommand=vsb.set)
         self.tree.pack(side="left", fill="both", expand=True, padx=(2, 0), pady=2)
-        vsb.pack(side="right", fill="y", pady=2)
+        vsb.pack(side="right", fill="y")
 
+        # Group headings: black semibold (Windows nav-pane categories), not grey.
         self.tree.tag_configure(
             "section",
-            font=("Segoe UI", 10, "bold"),
-            foreground=cx(self.theme, "text_secondary"),
+            font=self._font_bold,
+            foreground=cx(self.theme, "text_primary"),
         )
         self.tree.tag_configure(
             "page",
-            font=("Segoe UI", 10),
+            font=self._font_regular,
             foreground=cx(self.theme, "text_primary"),
         )
         self.tree.tag_configure(
             "muted",
-            foreground=cx(self.theme, "text_muted"),
-            font=("Segoe UI", 9),
+            foreground=cx(self.theme, "text_secondary"),
+            font=self._font_regular,
         )
         self.tree.tag_configure(
             "active_server",
             foreground=cx(self.theme, "active_dot"),
-            font=("Segoe UI", 10, "bold"),
+            font=self._font_bold,
         )
 
         self.tree.bind("<<TreeviewOpen>>", self._on_open)
@@ -306,6 +348,7 @@ class ObjectExplorer(ctk.CTkFrame):
             fg=cx(self.theme, "text_primary"),
             activebackground=cx(self.theme, "bg_selection"),
             activeforeground=cx(self.theme, "text_primary"),
+            font=self._font_regular,
             relief="flat",
             borderwidth=1,
         )
@@ -696,6 +739,11 @@ class ObjectExplorer(ctk.CTkFrame):
             self._menu.add_separator()
             self._menu.add_command(label="Refresh", command=self.reload)
             self._menu.add_command(label="Properties", command=lambda: self._fire_select(node))
+            self._menu.add_separator()
+            self._menu.add_command(
+                label="Remove Connection",
+                command=self._remove_selected_connection,
+            )
         elif node.kind in {NodeKind.TABLE, NodeKind.VIEW, NodeKind.COLLECTION}:
             self._menu.add_command(label="Properties", command=lambda: self._fire_select(node))
             self._menu.add_separator()
@@ -724,6 +772,88 @@ class ObjectExplorer(ctk.CTkFrame):
         server = self.selected_server()
         if server and self.on_connect:
             self.on_connect(server)
+
+    def _remove_selected_connection(self) -> None:
+        """Remove the selected saved server profile after confirmation."""
+        server = self.selected_server()
+        if server is None:
+            node = self.selected_node()
+            name = (node.server_name if node else "") or ""
+            if not name:
+                return
+        else:
+            name = server.name
+
+        confirm(
+            self.winfo_toplevel(),
+            self.theme,
+            title="Remove Connection",
+            message=(
+                f"Are you sure you want to remove '{name}'?\n\n"
+                "This action will remove the saved connection profile from "
+                "Database Automation Pro. It will NOT delete the actual database "
+                "server, databases, tables, or any data on that server."
+            ),
+            confirm_text="Remove",
+            cancel_text="Cancel",
+            destructive=True,
+            height=280,
+            on_confirm=lambda: self._do_remove_connection(name),
+        )
+
+    def _do_remove_connection(self, name: str) -> None:
+        target = (name or "").strip()
+        if not target:
+            return
+        active = self.get_active_connection()
+        active_name = ""
+        if active is not None:
+            active_name = (getattr(active, "saved_name", None) or getattr(active, "name", None) or "").strip()
+
+        removed = remove_server(target, self.owner_username)
+        if not removed and self.owner_username:
+            # Fall back for legacy profiles that have no owner stamp.
+            removed = remove_server(target)
+
+        if not removed:
+            alert(
+                self.winfo_toplevel(),
+                self.theme,
+                title="Remove Connection failed",
+                message=f"Could not remove saved connection '{target}'.",
+                success=False,
+            )
+            return
+
+        if active_name and active_name == target and self.on_disconnect:
+            try:
+                self.on_disconnect()
+            except Exception:
+                pass
+
+        self.reload()
+        if self.on_saved_servers_changed:
+            try:
+                self.on_saved_servers_changed(None)
+            except Exception:
+                pass
+        if self.on_refresh_request:
+            try:
+                self.on_refresh_request()
+            except Exception:
+                pass
+
+        alert(
+            self.winfo_toplevel(),
+            self.theme,
+            title="Connection removed",
+            message=(
+                f"'{target}' was removed from saved connections.\n"
+                "The database server itself was not changed."
+            ),
+            success=True,
+            height=260,
+        )
 
     def _on_open(self, _event=None) -> None:
         item = self.tree.focus()

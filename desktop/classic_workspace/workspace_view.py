@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from typing import Callable
 
@@ -11,11 +12,12 @@ from desktop.classic_workspace.chrome import cx
 from desktop.classic_workspace.object_explorer import ObjectExplorer
 from desktop.classic_workspace.properties_panel import PropertiesPanel
 from desktop.classic_workspace.tree_model import NodeKind, TreeNodeData
-from desktop.connection import ConnectionResult
+from desktop.connection import ConnectionResult, test_connection
 from desktop.connection_store import SavedServer, load_saved_servers
 from desktop.constants import APP_NAME
 from desktop.employee_store import EmployeeSession
 from desktop.lucide_icons import lucide_ctk_image
+from desktop.overlay import alert
 from desktop.status_footer import format_footer_version
 from desktop.theme import ThemeManager
 from desktop.views.base_view import BaseView
@@ -53,6 +55,7 @@ class ClassicWorkspaceView(BaseView):
         establish_callback: Callable[[ConnectionResult], None] | None = None,
         disconnect_callback: Callable[[], None] | None = None,
         sign_out_callback: Callable[[], None] | None = None,
+        saved_servers_changed_callback: Callable[[str | None], None] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(master, theme, log_callback, employee=employee, **kwargs)
@@ -61,6 +64,7 @@ class ClassicWorkspaceView(BaseView):
         self.establish_callback = establish_callback
         self.disconnect_callback = disconnect_callback
         self.on_sign_out = sign_out_callback
+        self.saved_servers_changed_callback = saved_servers_changed_callback
         self._status: ctk.CTkLabel | None = None
         self.explorer: ObjectExplorer | None = None
         self.properties: PropertiesPanel | None = None
@@ -117,6 +121,7 @@ class ClassicWorkspaceView(BaseView):
             on_disconnect=self._do_disconnect,
             on_navigate=self._nav,
             on_sign_out=self.on_sign_out,
+            on_saved_servers_changed=self.saved_servers_changed_callback,
         )
         self.explorer.pack(fill="both", expand=True)
 
@@ -127,7 +132,7 @@ class ClassicWorkspaceView(BaseView):
             self._crumb_bar,
             text="Workspace",
             anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=10),
+            font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=cx(self.theme, "text_muted"),
         )
         self._breadcrumb.pack(side="left", padx=8)
@@ -150,14 +155,21 @@ class ClassicWorkspaceView(BaseView):
             corner_radius=0,
         )
 
-        status = ctk.CTkFrame(self, fg_color=cx(self.theme, "status_bar"), corner_radius=0, height=26)
+        status = ctk.CTkFrame(
+            self,
+            fg_color=cx(self.theme, "status_bar"),
+            corner_radius=0,
+            height=24,
+            border_width=1,
+            border_color=cx(self.theme, "border"),
+        )
         status.grid(row=4, column=0, sticky="ew")
         status.grid_propagate(False)
         self._status_dot = ctk.CTkLabel(
             status,
             text="●",
             width=16,
-            font=ctk.CTkFont(family="Segoe UI", size=10),
+            font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=cx(self.theme, "status_muted"),
         )
         self._status_dot.pack(side="left", padx=(10, 2))
@@ -165,7 +177,7 @@ class ClassicWorkspaceView(BaseView):
             status,
             text="Disconnected",
             anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             text_color=cx(self.theme, "status_text"),
         )
         self._status.pack(side="left", padx=(0, 12))
@@ -173,7 +185,7 @@ class ClassicWorkspaceView(BaseView):
             status,
             text="Workspace",
             anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=10),
+            font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=cx(self.theme, "status_muted"),
         )
         self._status_detail.pack(side="left", padx=(0, 8))
@@ -181,7 +193,7 @@ class ClassicWorkspaceView(BaseView):
             status,
             text="Version: —   ·   Uptime: —   ·   Sessions: —",
             anchor="e",
-            font=ctk.CTkFont(family="Segoe UI", size=10),
+            font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=cx(self.theme, "status_muted"),
         )
         self._status_meta.pack(side="right", padx=(8, 12))
@@ -194,7 +206,9 @@ class ClassicWorkspaceView(BaseView):
             self,
             fg_color=cx(self.theme, "title_bar"),
             corner_radius=0,
-            height=42,
+            height=40,
+            border_width=1,
+            border_color=cx(self.theme, "border"),
         )
         bar.grid(row=0, column=0, sticky="ew")
         bar.grid_propagate(False)
@@ -202,7 +216,7 @@ class ClassicWorkspaceView(BaseView):
         left = ctk.CTkFrame(bar, fg_color="transparent")
         left.pack(side="left", fill="y", padx=(12, 0))
         try:
-            logo = lucide_ctk_image("database", "#5BA3F5", size=20)
+            logo = lucide_ctk_image("database", cx(self.theme, "title_icon"), size=20)
             self._title_icons.append(logo)
             ctk.CTkLabel(left, text="", image=logo, width=24, height=24).pack(
                 side="left", padx=(0, 8), pady=10
@@ -212,7 +226,7 @@ class ClassicWorkspaceView(BaseView):
                 left,
                 text="▣",
                 font=ctk.CTkFont(family="Segoe UI", size=16),
-                text_color="#5BA3F5",
+                text_color=cx(self.theme, "title_icon"),
             ).pack(side="left", padx=(0, 8), pady=8)
 
         titles = ctk.CTkFrame(left, fg_color="transparent")
@@ -220,14 +234,14 @@ class ClassicWorkspaceView(BaseView):
         ctk.CTkLabel(
             titles,
             text=APP_NAME,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
             text_color=cx(self.theme, "title_text"),
             anchor="w",
         ).pack(anchor="w")
         ctk.CTkLabel(
             titles,
             text="Enterprise Database Administration & Automation",
-            font=ctk.CTkFont(family="Segoe UI", size=9),
+            font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=cx(self.theme, "title_muted"),
             anchor="w",
         ).pack(anchor="w")
@@ -247,9 +261,9 @@ class ClassicWorkspaceView(BaseView):
                     image=img,
                     width=30,
                     height=28,
-                    corner_radius=6,
+                    corner_radius=0,
                     fg_color="transparent",
-                    hover_color="#243A66",
+                    hover_color=cx(self.theme, "title_hover"),
                     command=(lambda: self._nav("settings"))
                     if icon_name == "settings"
                     else (lambda: self._set_status("No new notifications")),
@@ -265,10 +279,10 @@ class ClassicWorkspaceView(BaseView):
         ctk.CTkLabel(
             right,
             text=f"  {uname}  ",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             text_color=cx(self.theme, "title_text"),
-            fg_color="#243A66",
-            corner_radius=10,
+            fg_color=cx(self.theme, "title_chip"),
+            corner_radius=0,
             height=24,
         ).pack(side="left", padx=(6, 0), pady=9)
 
@@ -296,7 +310,7 @@ class ClassicWorkspaceView(BaseView):
         try:
             self.update_idletasks()
             width = max(self._h_paned.winfo_width(), 900)
-            self._h_paned.sash_place(0, int(width * 0.23), 1)
+            self._h_paned.sash_place(0, int(width * 0.26), 1)
         except Exception:
             pass
 
@@ -348,6 +362,17 @@ class ClassicWorkspaceView(BaseView):
                     pass
 
         page = self._pages.get(key)
+        # Drop cached pages built under a dark theme so classic content stays white.
+        if page is not None:
+            page_theme = getattr(page, "theme", None)
+            if page_theme is not None and not getattr(page_theme, "is_light", False):
+                try:
+                    page.destroy()
+                except Exception:
+                    pass
+                self._pages.pop(key, None)
+                page = None
+
         if page is None:
             if not hasattr(app, "create_embedded_page"):
                 return False
@@ -365,6 +390,14 @@ class ClassicWorkspaceView(BaseView):
             if hasattr(page, "set_connection"):
                 page.set_connection(self.connection)
             self._apply_page_extra(page, key, extra)
+            try:
+                # Servers page keeps Control Panel chrome (white); others #F0F0F0.
+                if key == "servers":
+                    page.configure(fg_color=cx(self.theme, "bg_card"))
+                else:
+                    page.configure(fg_color=cx(self.theme, "bg_content"))
+            except Exception:
+                pass
 
         page.pack(fill="both", expand=True)
         self._active_content = key
@@ -441,13 +474,13 @@ class ClassicWorkspaceView(BaseView):
             btn = ctk.CTkButton(
                 strip,
                 text=label,
-                width=64,
+                width=len(label) * 8 + 24,
                 height=22,
                 corner_radius=0,
                 fg_color="transparent",
                 hover_color=cx(self.theme, "bg_card_hover"),
                 text_color=cx(self.theme, "text_primary"),
-                font=ctk.CTkFont(family="Segoe UI", size=10),
+                font=ctk.CTkFont(family="Segoe UI", size=12),
                 anchor="w",
             )
             btn.pack(side="left", padx=(6 if label == "File" else 0, 0), pady=2)
@@ -584,7 +617,7 @@ class ClassicWorkspaceView(BaseView):
                 compound="left",
                 width=width,
                 height=26,
-                corner_radius=5,
+                corner_radius=0,
                 fg_color=fg,
                 hover_color=hover,
                 border_width=bw,
@@ -592,7 +625,7 @@ class ClassicWorkspaceView(BaseView):
                 text_color=tc,
                 font=ctk.CTkFont(
                     family="Segoe UI",
-                    size=10,
+                    size=12,
                     weight="bold" if success else "normal",
                 ),
                 command=command,
@@ -773,26 +806,134 @@ class ClassicWorkspaceView(BaseView):
         if not self.establish_callback:
             self._nav("servers", saved_server=server.name, open_saved=True)
             return
-        try:
-            self.show_admin_panes()
-            if self.properties:
-                self.properties.show_saved_server(server, live=None)
-            conn = server.to_connection_result()
-            self.establish_callback(conn)
-            self._set_status(f"Connecting {server.name}…")
-            self.after(400, lambda: self.refresh(keep_server=server.name))
-        except Exception as exc:
-            self._set_status(f"Connect failed: {exc}")
-            self.log(f"Connect failed: {exc}", "ERROR")
+        self.show_admin_panes()
+        if self.properties:
+            self.properties.show_saved_server(server, live=None)
+        conn = server.to_connection_result()
+        self._set_status(f"Connecting {server.name}…")
+
+        def task() -> None:
+            from backend.services.ssh_host_keys import SshHostKeyError
+
+            host_key_error = None
+            try:
+                ok, message = test_connection(conn)
+            except SshHostKeyError as exc:
+                ok, message, host_key_error = False, str(exc), exc
+            except Exception as exc:
+                ok, message = False, str(exc)
+            self.after(
+                0,
+                lambda: self._finish_connect_server(
+                    server, conn, ok, message, host_key_error
+                ),
+            )
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _finish_connect_server(
+        self,
+        server: SavedServer,
+        conn: ConnectionResult,
+        ok: bool,
+        message: str,
+        host_key_error: Exception | None = None,
+    ) -> None:
+        if ok:
+            try:
+                established = True
+                if self.establish_callback:
+                    result = self.establish_callback(conn)
+                    if result is False:
+                        established = False
+                if not established:
+                    return
+                self._set_status(f"Connected {server.name}")
+                self.after(400, lambda: self.refresh(keep_server=server.name))
+                detail = (message or "").strip() or "Connected successfully."
+                alert(
+                    self,
+                    self.theme,
+                    title="Connected to the server successfully",
+                    message=(
+                        f"Connected to '{server.name}'.\n"
+                        f"Host: {server.host}:{server.port}\n\n"
+                        f"{detail}"
+                    ),
+                    height=300,
+                    success=True,
+                )
+            except Exception as exc:
+                detail = str(exc).strip() or "Connect failed."
+                self._set_status(f"Connect failed: {detail}")
+                self.log(f"Connect failed: {detail}", "ERROR")
+                alert(
+                    self,
+                    self.theme,
+                    title="Server is not connecting",
+                    message=(
+                        f"Could not open a session to '{server.name}'.\n\n{detail}"
+                    ),
+                    height=320,
+                )
+            return
+
+        detail = (message or "").strip() or "The server did not accept the connection."
+        self._set_status(f"Connect failed: {server.name}")
+        self.log(f"Connect failed ({server.name}): {detail}", "ERROR")
+        if self.properties:
+            self.properties.show_saved_server(server, live=None)
+        alert(
+            self,
+            self.theme,
+            title="Server is not connecting",
+            message=(
+                f"Connection to '{server.name}' failed.\n"
+                f"Host: {server.host}:{server.port}\n\n"
+                f"{detail}"
+            ),
+            height=340,
+        )
+        if host_key_error is not None:
+            from desktop.ssh_host_trust import maybe_offer_host_key_trust
+
+            maybe_offer_host_key_trust(self, host_key_error)
 
     def _do_disconnect(self) -> None:
         previous = ""
+        host = ""
+        port = ""
+        engine = ""
         if self.connection is not None:
             previous = (self.connection.saved_name or self.connection.name or "").strip()
+            host = str(getattr(self.connection, "host", "") or "")
+            port = str(getattr(self.connection, "port", "") or "")
+            db_type = getattr(self.connection, "db_type", None)
+            engine = str(getattr(db_type, "value", db_type) or "").upper()
+        if self.connection is None:
+            self._set_status("Disconnected")
+            return
         if self.disconnect_callback:
             self.disconnect_callback()
         self._set_status("Disconnected")
         self.after(200, lambda: self.refresh(keep_server=previous or None))
+        name = previous or "server"
+        endpoint = f"{host}:{port}" if host else ""
+        detail_lines = [f"Disconnected from '{name}'."]
+        if endpoint:
+            detail_lines.append(f"Host: {endpoint}")
+        if engine:
+            detail_lines.append(f"Engine: {engine}")
+        detail_lines.append("")
+        detail_lines.append("The active session has been closed successfully.")
+        alert(
+            self,
+            self.theme,
+            title="Disconnected from the server successfully",
+            message="\n".join(detail_lines),
+            height=280,
+            disconnect=True,
+        )
 
     def on_connection_changed(self) -> None:
         for page in self._pages.values():

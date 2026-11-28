@@ -31,10 +31,10 @@ def surface_card(parent, theme: ThemeManager) -> tuple[ctk.CTkFrame, ctk.CTkFram
     """Charcoal analytics surface — subtle border, restrained radius."""
     shell = ctk.CTkFrame(
         parent,
-        corner_radius=theme.radius("sm"),
+        corner_radius=0,
         fg_color=theme.c("surface"),
         border_width=1,
-        border_color=theme.c("border"),
+        border_color=theme.c("border_group"),
     )
     inner = ctk.CTkFrame(shell, fg_color="transparent")
     inner.pack(fill="both", expand=True, padx=12, pady=10)
@@ -175,20 +175,25 @@ def beacon_hero_header(
     quick_action_text: str = "Open Servers",
 ) -> dict[str, ctk.CTkLabel | ctk.CTkFrame]:
     """Mockup status banner: icon title, HEALTHY pill, LIVE pulse, Open Servers."""
+    from desktop.win_widgets import win_button, win_default_button
+
     wrap = ctk.CTkFrame(
         parent,
-        fg_color="#F3FAF7",
-        corner_radius=12,
+        fg_color=theme.c("surface"),
+        corner_radius=0,
         border_width=1,
-        border_color="#C8E6D9",
+        border_color=theme.c("border_group"),
     )
-    wrap.pack(fill="x", pady=(0, 12))
+    wrap.pack(fill="x", pady=(0, 8))
     body = ctk.CTkFrame(wrap, fg_color="transparent")
-    body.pack(fill="x", padx=18, pady=16)
+    body.pack(fill="x", padx=12, pady=10)
 
     top = ctk.CTkFrame(body, fg_color="transparent")
     top.pack(fill="x")
 
+    # Pack right-hand groups first so the buttons never get clipped on narrow windows.
+    right = ctk.CTkFrame(top, fg_color="transparent")
+    right.pack(side="right", padx=(8, 0))
     left = ctk.CTkFrame(top, fg_color="transparent")
     left.pack(side="left", fill="x", expand=True)
 
@@ -206,18 +211,18 @@ def beacon_hero_header(
     icon = lucide_icon_badge(
         title_row,
         "database",
-        "#0078D4",
-        "#DEECF9",
-        box=38,
-        icon_size=19,
-        radius=10,
+        theme.c("primary"),
+        theme.c("primary_muted"),
+        box=32,
+        icon_size=18,
+        radius=0,
     )
     icon.pack(side="left", padx=(0, 10))
     headline = ctk.CTkLabel(
         title_row,
         text="Database Infrastructure Status",
-        font=ctk.CTkFont(family="Segoe UI", size=17, weight="bold"),
-        text_color=theme.c("text_primary"),
+        font=theme.font(14, weight="bold"),
+        text_color=theme.c("text_heading"),
         anchor="w",
     )
     headline.pack(side="left")
@@ -240,32 +245,27 @@ def beacon_hero_header(
     )
     refreshed.pack(anchor="w", pady=(2, 0))
 
-    mid = ctk.CTkFrame(top, fg_color="transparent")
-    mid.pack(side="left", padx=(20, 12))
     health_badge = ctk.CTkLabel(
-        mid,
+        left,
         text="  HEALTHY — System is running normally.  ",
-        font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        text_color="#0B6A0B",
-        fg_color="#DFF5E5",
-        corner_radius=16,
-        height=34,
+        font=theme.font(9, weight="bold"),
+        text_color=theme.c("success"),
+        fg_color=theme.c("success_muted"),
+        corner_radius=0,
+        height=26,
     )
-    health_badge.pack(anchor="center", pady=(16, 0))
-
-    right = ctk.CTkFrame(top, fg_color="transparent")
-    right.pack(side="right", padx=(8, 0))
+    health_badge.pack(anchor="w", pady=(6, 0), before=summary)
 
     pulse_wrap = ctk.CTkFrame(right, fg_color="transparent")
     pulse_wrap.pack(side="left", padx=(0, 14))
     pulse_dot = ctk.CTkLabel(
         pulse_wrap,
         text="● LIVE",
-        font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-        text_color="#0B6A0B",
+        font=theme.font(10, weight="bold"),
+        text_color=theme.c("success"),
         anchor="e",
     )
-    pulse_dot.pack(anchor="e", pady=(8, 0))
+    pulse_dot.pack(anchor="e", pady=(4, 0))
     pulse_sub = ctk.CTkLabel(
         pulse_wrap,
         text="System activity",
@@ -278,30 +278,13 @@ def beacon_hero_header(
     actions = ctk.CTkFrame(right, fg_color="transparent")
     actions.pack(side="left", pady=(6, 0))
     if on_refresh:
-        refresh_btn = ghost_button(
-            actions,
-            theme,
-            text="Refresh",
-            command=on_refresh,
-            height=30,
-        )
-        refresh_btn.configure(width=80, corner_radius=7)
-        refresh_btn.pack(side="left", padx=(0, 8))
+        win_button(
+            actions, theme, text="Refresh", command=on_refresh, width=75
+        ).pack(side="left", padx=(0, 6))
     if on_quick_action:
-        btn = primary_button(
-            actions,
-            theme,
-            text=quick_action_text,
-            command=on_quick_action,
-            height=30,
-            width=124,
-        )
-        btn.configure(
-            corner_radius=7,
-            fg_color="#0078D4",
-            hover_color="#106EBE",
-        )
-        btn.pack(side="left")
+        win_default_button(
+            actions, theme, text=quick_action_text, command=on_quick_action, width=110
+        ).pack(side="left")
 
     return {
         "wrap": wrap,
@@ -328,61 +311,61 @@ def metric_card(
     chip_fg = theme.c("text_secondary")
     chip_bg = theme.c("bg_elevated")
 
-    # Pastel chips matching the reference screenshot
+    # Windows status tints from theme tokens (square tiles, no pastel web chips).
     tone_map = {
-        "linux_servers": ("#0078D4", "#DEECF9"),
-        "databases": ("#107C10", "#E6F4E6"),
-        "active_alerts": ("#CA5010", "#FFF4CE"),
-        "failed_today": ("#C42B1C", "#FDE7E9"),
-        "active_jobs": ("#0078D4", "#DEECF9"),
-        "system_status": ("#107C10", "#E6F4E6"),
+        "linux_servers": (theme.c("primary"), theme.c("primary_muted")),
+        "databases": (theme.c("success"), theme.c("success_muted")),
+        "active_alerts": (theme.c("warning"), theme.c("warning_muted")),
+        "failed_today": (theme.c("error"), theme.c("error_muted")),
+        "active_jobs": (theme.c("primary"), theme.c("primary_muted")),
+        "system_status": (theme.c("success"), theme.c("success_muted")),
     }
     chip_fg, chip_bg = tone_map.get(key, (chip_fg, chip_bg))
 
     shell = ctk.CTkFrame(
         parent,
-        corner_radius=12,
-        fg_color="#FFFFFF",
+        corner_radius=0,
+        fg_color=theme.c("surface"),
         border_width=1,
-        border_color=theme.c("border"),
+        border_color=theme.c("border_group"),
     )
     body = ctk.CTkFrame(shell, fg_color="transparent")
-    body.pack(fill="both", expand=True, padx=12, pady=12)
+    body.pack(fill="both", expand=True, padx=10, pady=8)
 
     top = ctk.CTkFrame(body, fg_color="transparent")
     top.pack(fill="x")
 
     icon = lucide_icon_badge(
-        top, icon_name, chip_fg, chip_bg, box=34, icon_size=17, radius=10
+        top, icon_name, chip_fg, chip_bg, box=28, icon_size=15, radius=0
     )
     icon.pack(side="left")
 
     title = ctk.CTkLabel(
         top,
         text=label,
-        font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+        font=theme.font(9, weight="bold"),
         text_color=theme.c("text_secondary"),
         anchor="w",
     )
-    title.pack(side="left", padx=(10, 0), fill="x", expand=True)
+    title.pack(side="left", padx=(8, 0), fill="x", expand=True)
 
     value = ctk.CTkLabel(
         body,
         text="0",
-        font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold"),
+        font=theme.font(20, weight="bold"),
         text_color=theme.c("text_primary"),
         anchor="w",
     )
-    value.pack(anchor="w", pady=(10, 0))
+    value.pack(anchor="w", pady=(6, 0))
 
     secondary_lbl = ctk.CTkLabel(
         body,
         text=secondary or "—",
-        font=ctk.CTkFont(family="Segoe UI", size=10),
-        text_color=theme.c("text_muted"),
+        font=theme.font(8),
+        text_color=theme.c("text_secondary"),
         anchor="w",
     )
-    secondary_lbl.pack(anchor="w", pady=(2, 0))
+    secondary_lbl.pack(anchor="w", pady=(0, 0))
     return shell, value, secondary_lbl
 
 
@@ -421,9 +404,9 @@ def empty_state(
     wrap = ctk.CTkFrame(
         parent,
         fg_color=wrap_bg,
-        corner_radius=theme.radius("sm"),
+        corner_radius=0,
         border_width=1,
-        border_color=theme.c("border"),
+        border_color=theme.c("border_group"),
     )
     wrap.pack(fill="x", pady=4)
     inner = ctk.CTkFrame(wrap, fg_color="transparent")
@@ -434,9 +417,9 @@ def empty_state(
         icon_name,
         icon_fg,
         theme.c("surface"),
-        box=36,
-        icon_size=18,
-        radius=10,
+        box=32,
+        icon_size=16,
+        radius=0,
     )
     badge_box.pack()
 

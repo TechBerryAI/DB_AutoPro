@@ -6,7 +6,14 @@ from unittest.mock import patch
 import pytest
 
 from backend.core.exceptions import BackupError
-from backend.models.schemas import BackupMethod, BackupRequest, DatabaseType
+from backend.models.schemas import (
+    BackupCategory,
+    BackupMethod,
+    BackupMode,
+    BackupRequest,
+    DatabaseType,
+    backup_methods_for,
+)
 from backend.services.backup_service import BackupService
 
 
@@ -45,3 +52,38 @@ def test_apply_retention_policy(backup_service, tmp_path):
     os.utime(old_file, (old_time, old_time))
     deleted = backup_service.apply_retention_policy()
     assert deleted >= 1
+
+
+def test_postgresql_logical_methods_include_dumpall():
+    methods = backup_methods_for(DatabaseType.POSTGRESQL, BackupCategory.LOGICAL)
+    assert BackupMethod.PG_DUMP in methods
+    assert BackupMethod.PG_DUMPALL in methods
+
+
+def test_pg_dumpall_local_output_uses_cluster_filename(backup_service, tmp_path):
+    request = BackupRequest(
+        profile="default",
+        db_type=DatabaseType.POSTGRESQL,
+        method=BackupMethod.PG_DUMPALL,
+        backup_mode=BackupMode.FULL,
+        database=None,
+        local_output_dir=str(tmp_path),
+    )
+    path = backup_service._resolve_output_path(request)
+    assert path.parent == tmp_path
+    assert path.name.startswith("all_db_backup_")
+    assert path.suffix == ".sql"
+
+
+def test_pg_dump_single_db_output_unchanged(backup_service, tmp_path):
+    request = BackupRequest(
+        profile="default",
+        db_type=DatabaseType.POSTGRESQL,
+        method=BackupMethod.PG_DUMP,
+        backup_mode=BackupMode.FULL,
+        database="company_db",
+        local_output_dir=str(tmp_path),
+    )
+    path = backup_service._resolve_output_path(request)
+    assert path.name.startswith("postgresql_company_db_full_")
+    assert path.suffix == ".sql"

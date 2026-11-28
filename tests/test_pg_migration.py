@@ -565,18 +565,30 @@ def test_source_and_target_selection_are_independent():
         confirmed=True,
         busy=False,
     ) is None
-    blocked = start_block_reason(
-        source_type="mysql",
+    assert start_block_reason(
+        source_type="mssql",
         target_type="mongodb",
         precheck_ready=True,
         plan_current=True,
         confirmed=True,
         busy=False,
-    )
-    assert blocked
-    assert "mysql-to-mongodb" in blocked
-    assert "not implemented" in blocked
-    assert "No schema or data was copied." in blocked
+    ) is None
+    assert start_block_reason(
+        source_type="mssql",
+        target_type="mysql",
+        precheck_ready=True,
+        plan_current=True,
+        confirmed=True,
+        busy=False,
+    ) is None
+    assert start_block_reason(
+        source_type="mssql",
+        target_type="oracle",
+        precheck_ready=True,
+        plan_current=True,
+        confirmed=True,
+        busy=False,
+    ) is None
     assert start_block_reason(
         source_type="postgresql",
         target_type="postgresql",
@@ -597,7 +609,12 @@ def test_postgresql_to_mysql_api_does_not_open_a_connector(monkeypatch):
     assert unsupported_migration_reason("mssql", "postgresql") is None
     assert unsupported_migration_reason("oracle", "postgresql") is None
     assert unsupported_migration_reason("mongodb", "postgresql") is None
-    assert unsupported_migration_reason("mysql", "mongodb") is not None
+    assert unsupported_migration_reason("mysql", "mssql") is None
+    assert unsupported_migration_reason("mysql", "oracle") is None
+    assert unsupported_migration_reason("mysql", "mongodb") is None
+    assert unsupported_migration_reason("mssql", "mongodb") is None
+    assert unsupported_migration_reason("mssql", "mysql") is None
+    assert unsupported_migration_reason("mssql", "oracle") is None
 
     from backend.core.exceptions import MigrationError
     from backend.models.schemas import DatabaseType, MigrationRequest

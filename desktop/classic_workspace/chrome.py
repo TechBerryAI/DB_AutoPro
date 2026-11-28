@@ -1,7 +1,7 @@
-"""Enterprise classic-desktop surfaces for the administration workspace.
+"""Windows 10 classic-desktop surfaces for the administration workspace.
 
-Enterprise SaaS / SSMS hybrid: soft cool content, blue for selection +
-primary actions + Object Explorer header, dark navy for the status strip.
+Control Panel / MMC palette: #F0F0F0 chrome, white content panes, Windows
+accent #0078D7 for selection + default actions + tool-window headers.
 """
 
 from __future__ import annotations
@@ -9,65 +9,74 @@ from __future__ import annotations
 from desktop.theme import ThemeManager
 
 LIGHT: dict[str, str] = {
-    "bg_app": "#F4F7FB",
-    "bg_content": "#F4F7FB",
+    "bg_app": "#F0F0F0",
+    "bg_content": "#F0F0F0",
     "bg_card": "#FFFFFF",
-    "bg_elevated": "#EEF2F7",
+    "bg_elevated": "#E1E1E1",
     "bg_input": "#FFFFFF",
-    "bg_card_hover": "#E8EEF5",
-    "bg_zebra": "#F7F9FC",
-    "bg_selection": "#D6E9FF",
-    "bg_current_line": "#F0F7FC",
-    "border": "#D0D7E2",
-    "border_subtle": "#E2E8F0",
-    "border_strong": "#A8B3C4",
-    "text_primary": "#0F172A",
-    "text_secondary": "#475569",
-    "text_muted": "#64748B",
-    # Blue only for selection / primary action / tool-window header
-    "primary": "#0078D4",
-    "primary_hover": "#106EBE",
-    "primary_muted": "#DEECF9",
-    "header_bar": "#1B305E",
+    "bg_card_hover": "#E5F3FF",
+    "bg_zebra": "#F7F7F7",
+    "bg_selection": "#CCE8FF",
+    "bg_current_line": "#E5F3FF",
+    "border": "#D9D9D9",
+    "border_subtle": "#E5E5E5",
+    "border_strong": "#ADADAD",
+    "text_primary": "#000000",
+    "text_secondary": "#6D6D6D",
+    "text_muted": "#6D6D6D",
+    # Windows accent: selection / default action / tool-window header
+    "primary": "#0078D7",
+    "primary_hover": "#1683DB",
+    "primary_muted": "#E5F1FB",
+    "header_bar": "#0078D7",
     "header_text": "#FFFFFF",
-    "accent": "#0078D4",
-    "accent_hover": "#106EBE",
+    "accent": "#0078D7",
+    "accent_hover": "#1683DB",
     "text_on_primary": "#FFFFFF",
     "success": "#107C10",
-    "success_muted": "#E6F4E6",
-    "warning": "#CA5010",
-    "warning_muted": "#FFF8E1",
+    "success_muted": "#DFF6DD",
+    "warning": "#9D5D00",
+    "warning_muted": "#FFF4CE",
     "error": "#C42B1C",
     "error_muted": "#FDE7E9",
-    "info": "#0078D4",
-    "info_muted": "#DEECF9",
-    "metric_blue": "#0078D4",
-    "metric_amber": "#CA5010",
-    "gutter": "#EEF2F7",
-    "gutter_text": "#94A3B8",
-    # Dark navy chrome (mockup top/bottom bars)
-    "title_bar": "#1B305E",
-    "title_text": "#FFFFFF",
-    "title_muted": "#A8B8D0",
-    "status_bar": "#1B305E",
-    "status_text": "#E8EEF5",
-    "status_muted": "#A8B8D0",
-    "active_dot": "#22C55E",
-    "tree_guide": "#94A3B8",
-    "toolbar": "#EEF2F7",
+    "info": "#0078D7",
+    "info_muted": "#E5F1FB",
+    "metric_blue": "#0078D7",
+    "metric_amber": "#9D5D00",
+    "gutter": "#F0F0F0",
+    "gutter_text": "#6D6D6D",
+    # Windows title bar (white) + status bar (#F0F0F0)
+    "title_bar": "#FFFFFF",
+    "title_text": "#000000",
+    "title_muted": "#6D6D6D",
+    "title_hover": "#E5F3FF",
+    "title_chip": "#E5F1FB",
+    "title_icon": "#0078D7",
+    "status_bar": "#F0F0F0",
+    "status_text": "#000000",
+    "status_muted": "#6D6D6D",
+    "active_dot": "#107C10",
+    "tree_guide": "#ADADAD",
+    "toolbar": "#F0F0F0",
+    # Windows 10 scrollbar
+    "scroll_trough": "#F0F0F0",
+    "scroll_thumb": "#CDCDCD",
+    "scroll_thumb_active": "#A6A6A6",
+    "scroll_thumb_pressed": "#606060",
+    "scroll_arrow": "#606060",
     "connect_ok": "#107C10",
     "connect_ok_hover": "#0B5A0B",
 }
 
 SIDEBAR: dict[str, str] = {
     "bg": "#FFFFFF",
-    "card": "#F8FAFC",
-    "border": "#D0D7E2",
-    "text": "#0F172A",
-    "muted": "#64748B",
-    "hover": "#E8EEF5",
-    "active": "#D6E9FF",
-    "accent": "#0078D4",
+    "card": "#F0F0F0",
+    "border": "#D9D9D9",
+    "text": "#000000",
+    "muted": "#6D6D6D",
+    "hover": "#E5F3FF",
+    "active": "#CCE8FF",
+    "accent": "#0078D7",
 }
 
 

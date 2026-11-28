@@ -2,9 +2,51 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from backend.services.to_pg_migration.mapping import map_column, quote_pg
+
+_COLUMN_TYPE_LENGTH = re.compile(r"^(?:var)?(?:national\s+)?char(?:acter)?\s*\(\s*(\d+)\s*\)", re.I)
+
+
+def _row_get(row: dict, *keys, default=None):
+    """Read a column value regardless of key case (MySQL information_schema varies)."""
+    if not row:
+        return default
+    for key in keys:
+        if key in row and row[key] is not None:
+            return row[key]
+        upper = key.upper()
+        if upper in row and row[upper] is not None:
+            return row[upper]
+        lower = key.lower()
+        if lower in row and row[lower] is not None:
+            return row[lower]
+    return default
+
+
+def _character_length(column: dict):
+    """Best-effort character length from information_schema / column_type."""
+    length = _row_get(
+        column,
+        "character_maximum_length",
+        "CHARACTER_MAXIMUM_LENGTH",
+        "CHAR_LENGTH",
+        "DATA_LENGTH",
+    )
+    if length is not None and length != "":
+        try:
+            size = int(length)
+            if size > 0:
+                return size
+        except (TypeError, ValueError):
+            pass
+    column_type = str(_row_get(column, "column_type", "COLUMN_TYPE", default="") or "")
+    match = _COLUMN_TYPE_LENGTH.match(column_type.strip())
+    if match:
+        return int(match.group(1))
+    return None
 
 
 @dataclass
@@ -75,17 +117,17 @@ def load_relational_table(kind: str, source_query, name: str) -> TableSpec:
         spec.blocked = f"Table {name} has no columns."
         return spec
     for column in columns:
-        column_name = str(column.get("column_name") or column.get("COLUMN_NAME") or "")
-        data_type = str(column.get("data_type") or column.get("DATA_TYPE") or "")
-        extra = str(column.get("extra") or column.get("EXTRA") or "").lower()
-        identity = str(column.get("is_identity") or "")
-        auto = "auto_increment" in extra or str(identity).lower() in {"yes", "1", "true"}
+        column_name = str(_row_get(column, "column_name", "COLUMN_NAME", default="") or "")
+        data_type = str(_row_get(column, "data_type", "DATA_TYPE", default="") or "")
+        extra = str(_row_get(column, "extra", "EXTRA", default="") or "").lower()
+        identity = str(_row_get(column, "is_identity", "IS_IDENTITY", default="") or "")
+        auto = "auto_increment" in extra or identity.lower() in {"yes", "1", "true"}
         pg_type, lossy, error = map_column(
             kind,
             data_type,
-            length=column.get("character_maximum_length") or column.get("CHAR_LENGTH") or column.get("DATA_LENGTH"),
-            precision=column.get("numeric_precision") or column.get("DATA_PRECISION"),
-            scale=column.get("numeric_scale") or column.get("DATA_SCALE"),
+            length=_character_length(column),
+            precision=_row_get(column, "numeric_precision", "NUMERIC_PRECISION", "DATA_PRECISION"),
+            scale=_row_get(column, "numeric_scale", "NUMERIC_SCALE", "DATA_SCALE"),
         )
         if error or not pg_type:
             spec.blocked = f"{name}.{column_name} was not mapped: {error}"
@@ -95,7 +137,7 @@ def load_relational_table(kind: str, source_query, name: str) -> TableSpec:
             return spec
         if lossy:
             spec.conversions.append(f"{name}.{column_name}: {lossy}")
-        nullable = str(column.get("is_nullable") or column.get("NULLABLE") or "YES").upper() in {"YES", "Y"}
+        nullable = str(_row_get(column, "is_nullable", "NULLABLE", default="YES") or "YES").upper() in {"YES", "Y"}
         spec.columns.append(ColumnSpec(column_name, pg_type, nullable, auto_increment=auto, lossy=lossy))
     spec.primary_key = _primary_key(kind, source_query, name)
     if any(column.auto_increment for column in spec.columns):
@@ -106,8 +148,11 @@ def load_relational_table(kind: str, source_query, name: str) -> TableSpec:
 def _columns(kind: str, source_query, name: str) -> list[dict]:
     if kind == "mysql":
         return source_query(
-            "SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, "
-            "is_nullable, extra FROM information_schema.columns "
+            "SELECT column_name AS column_name, data_type AS data_type, column_type AS column_type, "
+            "character_maximum_length AS character_maximum_length, "
+            "numeric_precision AS numeric_precision, numeric_scale AS numeric_scale, "
+            "is_nullable AS is_nullable, extra AS extra "
+            "FROM information_schema.columns "
             f"WHERE table_schema = DATABASE() AND table_name = {_sql(name)} ORDER BY ordinal_position"
         )
     if kind == "mssql":
@@ -150,7 +195,7 @@ def _primary_key(kind: str, source_query, name: str) -> list[str]:
         return []
     names = []
     for row in rows or []:
-        value = str(row.get("column_name") or row.get("COLUMN_NAME") or "")
+        value = str(_row_get(row, "column_name", "COLUMN_NAME", default="") or "")
         if value:
             names.append(value)
     return names
@@ -174,7 +219,7 @@ def list_source_tables(kind: str, source_query) -> list[str]:
         rows = source_query("SELECT table_name FROM user_tables ORDER BY 1")
     names = []
     for row in rows or []:
-        value = str(row.get("table_name") or row.get("TABLE_NAME") or "")
+        value = str(_row_get(row, "table_name", "TABLE_NAME", default="") or "")
         if value:
             names.append(value)
     return names

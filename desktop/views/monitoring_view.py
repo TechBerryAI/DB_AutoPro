@@ -35,11 +35,12 @@ class MonitoringView(BaseView):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, padx=24, pady=(16, 0), sticky="ew")
-        from desktop.ops_widgets import page_header
+        from desktop.win_widgets import win_page_header
 
-        page_header(
+        self.configure(fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+        header = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        header.grid(row=0, column=0, padx=12, pady=(10, 6), sticky="ew")
+        win_page_header(
             header,
             self.theme,
             "Audit Log",
@@ -47,18 +48,36 @@ class MonitoringView(BaseView):
                 "Application activity trail from this workstation "
                 "(connect, backup, restore, and other recorded actions)."
             ),
-        )
+        ).pack(anchor="w")
 
         self.results = ctk.CTkTextbox(
             self,
-            font=ctk.CTkFont(family="Consolas", size=12),
-            fg_color=self.theme.c("surface"),
+            font=self.theme.font(9, mono=True),
+            fg_color=self.theme.c("bg_input"),
             border_width=1,
-            border_color=self.theme.c("border"),
+            border_color=self.theme.c("border_entry"),
             text_color=self.theme.c("text_primary"),
-            corner_radius=self.theme.radius("sm"),
+            corner_radius=0,
         )
-        self.results.grid(row=1, column=0, padx=24, pady=(0, 16), sticky="nsew")
+        self.results.grid(row=1, column=0, padx=12, pady=(0, 12), sticky="nsew")
+
+    @staticmethod
+    def _format_line(line: str) -> str:
+        """One readable row per JSON audit record; non-JSON lines pass through."""
+        import json
+
+        text = str(line).strip()
+        if not text.startswith("{"):
+            return text
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            return text
+        if not isinstance(rec, dict) or "message" not in rec:
+            return text
+        stamp = str(rec.get("timestamp", ""))[:19].replace("T", " ")
+        level = str(rec.get("level", "INFO"))
+        return f"{stamp}  {level:<7}  {rec.get('message', '')}"
 
     def refresh(self, *, force: bool = False) -> None:
         """Reload audit lines from disk."""
@@ -86,5 +105,5 @@ class MonitoringView(BaseView):
             return
 
         for line in logs:
-            self.results.insert("end", f"{line}\n")
+            self.results.insert("end", f"{self._format_line(line)}\n")
         self.log(f"Loaded {len(logs)} audit log entr{'y' if len(logs) == 1 else 'ies'}")

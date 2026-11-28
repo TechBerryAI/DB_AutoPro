@@ -225,12 +225,17 @@ def _postgresql_logical_full(
         ]
     else:
         tool = "pg_dump"
-        db = request.database or conn.database
         from backend.services.backup_catalog import (
             build_pg_dump_extra_args,
+            resolve_pg_dump_database,
             resolve_pg_dump_format,
         )
         from backend.models.schemas import PgDumpFormat
+
+        try:
+            db = resolve_pg_dump_database(request, conn.database)
+        except ValueError as exc:
+            raise BackupError(str(exc)) from exc
 
         # Directory format requires the target path itself to not exist yet.
         if (
@@ -263,6 +268,27 @@ def _postgresql_logical_full(
         progress_callback=progress_callback,
         expected_bytes=None,
     )
+    if output_path.is_file() and output_path.suffix.lower() == ".sql":
+        from backend.services.backup_catalog import resolve_pg_data_export_method, resolve_pg_dump_format
+        from backend.models.schemas import PgDumpFormat
+        from backend.services.pg_tools import (
+            assert_pg_dumpall_cluster_sql,
+            assert_pg_plain_sql_data_style,
+            assert_readable_sql_dump,
+        )
+
+        try:
+            if request.method == BackupMethod.PG_DUMPALL:
+                assert_pg_dumpall_cluster_sql(output_path)
+            else:
+                assert_readable_sql_dump(output_path)
+                if resolve_pg_dump_format(request) == PgDumpFormat.PLAIN:
+                    assert_pg_plain_sql_data_style(
+                        output_path,
+                        resolve_pg_data_export_method(request).value,
+                    )
+        except ValueError as exc:
+            raise BackupError(str(exc)) from exc
     if progress_callback:
         if output_path.is_file():
             size_mb = output_path.stat().st_size / (1024 * 1024)
@@ -287,8 +313,10 @@ def _postgresql_logical_full_via_ssh(
     from backend.models.schemas import PgDumpFormat
     from backend.services.backup_catalog import (
         build_pg_dump_common_args,
+        build_pg_dump_data_args,
         build_pg_dump_format_args,
         build_pg_dump_scope_args,
+        resolve_pg_dump_database,
         resolve_pg_dump_format,
         resolve_pg_file_extension,
     )
@@ -309,11 +337,18 @@ def _postgresql_logical_full_via_ssh(
     if not request.use_remote_exec:
         output_path.parent.mkdir(parents=True, exist_ok=True)
     pg_host, pg_port = pg_endpoint_from_connection(conn)
-    db = request.database or conn.database
     dumpall = request.method == BackupMethod.PG_DUMPALL
+    if dumpall:
+        db = None
+    else:
+        try:
+            db = resolve_pg_dump_database(request, conn.database)
+        except ValueError as exc:
+            raise BackupError(str(exc)) from exc
     fmt = None if dumpall else resolve_pg_dump_format(request)
     is_directory = fmt == PgDumpFormat.DIRECTORY
     keep_on_server = bool(request.use_remote_exec)
+    selected_final_path = ""
     # pg_dump custom/tar/directory need a seekable path — they reject -f - (stdout).
     # Only Plain SQL (and pg_dumpall) can stream over SSH; other formats write to
     # /tmp on the server then download via SFTP. When keeping on the server, never stream.
@@ -327,36 +362,25 @@ def _postgresql_logical_full_via_ssh(
     elif is_directory:
         remote_name = output_path.name
     else:
-        ext = resolve_pg_file_extension(request)
-        remote_name = (
-            output_path.name
-            if output_path.suffix
-            else f"{output_path.name}.{ext or 'dump'}"
+        ext = resolve_pg_file_extension(request) or (
+            "sql" if fmt == PgDumpFormat.PLAIN else "dump"
         )
-    if keep_on_server:
-        from backend.services.ssh_client import ensure_remote_backup_dir
-
-        try:
-            backup_root = ensure_remote_backup_dir(
-                ssh,
-                request.remote_output_dir or ssh.get("remote_backup_dir"),
-            )
-        except RuntimeError as exc:
-            raise BackupError(str(exc)) from exc
-        remote_path = f"{backup_root}/{remote_name}"
-    else:
-        remote_path = f"/tmp/{remote_name}"
-
-    if is_directory and output_path.exists():
-        raise BackupError(
-            f"Directory format output already exists: {output_path}. "
-            "Choose a new backup or remove the existing folder."
-        )
-
+        # Force the on-disk name to match the dump format so a custom archive
+        # is never saved as ".sql" (and plain SQL never as ".dump").
+        stem = output_path.stem if output_path.suffix else output_path.name
+        remote_name = f"{stem}.{ext}"
     if progress_callback:
-        progress_callback(0.12, "Locating pg_dump on Linux server...")
+        progress_callback(
+            0.12,
+            "Locating pg_dumpall on Linux server..." if dumpall else "Locating pg_dump on Linux server...",
+        )
     try:
-        pg_dump_path = resolve_remote_pg_dump_path(ssh, None)
+        if dumpall:
+            from backend.services.ssh_client import resolve_remote_pg_tool_path
+
+            pg_dump_path = resolve_remote_pg_tool_path(ssh, "pg_dumpall")
+        else:
+            pg_dump_path = resolve_remote_pg_dump_path(ssh, None)
     except RuntimeError as exc:
         raise BackupError(str(exc)) from exc
 
@@ -367,6 +391,56 @@ def _postgresql_logical_full_via_ssh(
     except Exception:
         peer_auth = False
 
+    if keep_on_server:
+        from backend.services.ssh_client import (
+            ensure_remote_backup_dir,
+            ensure_remote_dir_writable_by_postgres,
+        )
+
+        selected_final_path = ""
+        try:
+            selected_dir = (request.remote_output_dir or "").strip()
+            final_root = ensure_remote_backup_dir(
+                ssh,
+                selected_dir or ssh.get("remote_backup_dir"),
+                # Honor the Server path the user picked — do not silently move
+                # the dump to /mnt/backup or another default.
+                allow_fallback=not bool(selected_dir),
+            )
+            write_root = final_root
+            # peer-auth pg_dump runs as OS user postgres, who often cannot write
+            # folders the SSH user can (e.g. under /root). Stage elsewhere, then
+            # move the finished file into the selected Server path.
+            if peer_auth:
+                try:
+                    write_root = ensure_remote_dir_writable_by_postgres(
+                        ssh,
+                        final_root,
+                        allow_fallback=not bool(selected_dir),
+                    )
+                except RuntimeError:
+                    if not selected_dir:
+                        raise
+                    write_root = ensure_remote_dir_writable_by_postgres(
+                        ssh,
+                        "/tmp/db_autopro_backups",
+                        allow_fallback=True,
+                    )
+            backup_root = write_root
+            selected_final_path = f"{final_root.rstrip('/')}/{remote_name}"
+        except RuntimeError as exc:
+            raise BackupError(str(exc)) from exc
+        remote_path = f"{backup_root.rstrip('/')}/{remote_name}"
+    else:
+        remote_path = f"/tmp/{remote_name}"
+        selected_final_path = ""
+
+    if is_directory and output_path.exists():
+        raise BackupError(
+            f"Directory format output already exists: {output_path}. "
+            "Choose a new backup or remove the existing folder."
+        )
+
     if not use_stream:
         try:
             remove_remote_path(ssh, remote_path)
@@ -374,10 +448,22 @@ def _postgresql_logical_full_via_ssh(
             pass
 
     ssh_user = str((_ssh_kwargs(ssh).get("username") or "")).strip()
-    format_args = None if dumpall else build_pg_dump_format_args(request)
+    # Files kept on the Linux server (and any .sql name) must be Plain SQL so
+    # `cat` shows CREATE/COPY text — never a custom/binary archive.
+    if dumpall:
+        format_args = None
+    elif keep_on_server or str(remote_path).lower().endswith(".sql"):
+        format_args = ["--format=plain"]
+    else:
+        format_args = build_pg_dump_format_args(request)
     scope_args = None
     if not dumpall:
-        scope_args = build_pg_dump_common_args(request) + build_pg_dump_scope_args(request)
+        # scope + Plain SQL data style (--inserts) travel as extra_args.
+        scope_args = (
+            build_pg_dump_common_args(request)
+            + build_pg_dump_scope_args(request)
+            + build_pg_dump_data_args(request)
+        )
 
     def _build_command(*, use_peer: bool, stream: bool) -> str:
         return build_pg_dump_remote_command(
@@ -405,6 +491,25 @@ def _postgresql_logical_full_via_ssh(
                 f"{detail}\n\n"
                 "Custom and Tar formats cannot write to a pipe. "
                 "The app should save them to a temporary file on the Linux server first."
+            )
+        elif (
+            "could not open output file" in lowered
+            or (
+                "permission denied" in lowered
+                and (
+                    "-f " in lowered
+                    or ".sql" in lowered
+                    or ".dump" in lowered
+                    or "output file" in lowered
+                )
+            )
+        ):
+            detail = (
+                f"{detail}\n\n"
+                "The backup folder on the Linux server is not writable by the user "
+                "running pg_dump (often the postgres OS user). Choose a dedicated "
+                "Server path such as /mnt/backup or ~/db_autopro_backups — not a "
+                "system directory like /var/lib."
             )
         elif "permission denied" in lowered:
             detail = (
@@ -529,6 +634,32 @@ def _postgresql_logical_full_via_ssh(
         if not output_path.exists() or output_path.stat().st_size <= 0:
             raise BackupError("Streamed backup finished but the local file is empty.")
 
+        if output_path.suffix.lower() == ".sql":
+            from backend.services.backup_catalog import resolve_pg_data_export_method, resolve_pg_dump_format
+            from backend.models.schemas import PgDumpFormat
+            from backend.services.pg_tools import (
+                assert_pg_dumpall_cluster_sql,
+                assert_pg_plain_sql_data_style,
+                assert_readable_sql_dump,
+            )
+
+            try:
+                if dumpall:
+                    assert_pg_dumpall_cluster_sql(output_path)
+                else:
+                    assert_readable_sql_dump(output_path)
+                    if resolve_pg_dump_format(request) == PgDumpFormat.PLAIN:
+                        assert_pg_plain_sql_data_style(
+                            output_path,
+                            resolve_pg_data_export_method(request).value,
+                        )
+            except ValueError as exc:
+                try:
+                    output_path.unlink()
+                except OSError:
+                    pass
+                raise BackupError(str(exc)) from exc
+
         if progress_callback:
             local_mb = output_path.stat().st_size / (1024 * 1024)
             elapsed = int(time.monotonic() - started)
@@ -546,7 +677,8 @@ def _postgresql_logical_full_via_ssh(
     if progress_callback:
         label = "pg_dumpall" if dumpall else "pg_dump"
         mode = "as postgres OS user" if peer_auth else f"as DB user '{conn.username}'"
-        progress_callback(0.18, f"Running {label} on Linux server {mode}...")
+        fmt_note = " (Plain SQL text)" if (dumpall or (format_args and "--format=plain" in format_args)) else ""
+        progress_callback(0.18, f"Running {label} on Linux server {mode}{fmt_note}...")
 
     latest_dump_bytes: list[int] = [0]
     stop_size_poll = threading.Event()
@@ -633,11 +765,118 @@ def _postgresql_logical_full_via_ssh(
         remove_remote_path(ssh, remote_path)
         raise BackupError("pg_dump finished but the backup file is missing or empty on the server.")
 
+    # Reject custom/gzip/binary archives saved under a .sql name (not cat-readable).
+    if str(remote_path).lower().endswith(".sql"):
+        rp = shlex.quote(remote_path)
+        probe = (
+            f"sig=$(head -c 5 {rp} 2>/dev/null | od -An -tx1 | tr -d ' \\n'); "
+            f"echo \"$sig\"; "
+            f"file -b {rp} 2>/dev/null || true"
+        )
+        try:
+            head_code, head_out, _head_err = run_ssh_command(
+                command=probe,
+                timeout=30,
+                **_ssh_kwargs(ssh),
+            )
+        except Exception:
+            head_code, head_out = 1, ""
+        blob = (head_out or "").lower()
+        # PGDMP hex = 5047444d50; gzip magic = 1f8b
+        hex_prefix = "".join(blob.splitlines()[:1]).replace(" ", "")
+        binary = head_code == 0 and (
+            hex_prefix.startswith("5047444d50")
+            or hex_prefix.startswith("1f8b")
+            or "postgresql custom" in blob
+            or "gzip compressed" in blob
+        )
+        if binary:
+            remove_remote_path(ssh, remote_path)
+            raise BackupError(
+                "Backup file is not Plain SQL text (custom/binary archive detected). "
+                "Server-side PostgreSQL backups must use Plain SQL so cat shows "
+                "CREATE/COPY. Fully quit and restart Database Automation Pro, delete "
+                "the old .sql file on the server, then run a new backup."
+            )
+        if dumpall:
+            # pg_dumpall cluster dump must look like the reference Plain SQL format.
+            cluster_check = (
+                f"test -s {rp} "
+                f"&& grep -a -qi 'PostgreSQL database cluster dump' {rp} "
+                f"&& (grep -a -qi 'CREATE ROLE' {rp} || grep -a -qi '^-- Roles' {rp}) "
+                f"&& (grep -a -q '\\\\connect' {rp} || grep -a -qi 'CREATE DATABASE' {rp}) "
+                f"&& (grep -a -qi 'CREATE TABLE' {rp} || grep -a -qi 'CREATE DATABASE' {rp}) "
+                f"&& grep -a -qi 'cluster dump complete' {rp}"
+            )
+            try:
+                cluster_code, _cout, _cerr = run_ssh_command(
+                    command=f"bash -lc {shlex.quote(cluster_check)}",
+                    timeout=120,
+                    **_ssh_kwargs(ssh),
+                )
+            except Exception:
+                cluster_code = 1
+            if cluster_code != 0:
+                remove_remote_path(ssh, remote_path)
+                raise BackupError(
+                    "Cluster backup validation failed. The file is not a complete "
+                    "pg_dumpall Plain SQL dump (expected cluster dump header, roles, "
+                    "\\connect/CREATE DATABASE, and cluster dump complete marker)."
+                )
+        else:
+            from backend.services.backup_catalog import resolve_pg_data_export_method
+
+            style = resolve_pg_data_export_method(request).value
+            if style == "insert":
+                # Reject COPY data; require INSERT (or schema-only CREATE TABLE).
+                check = (
+                    f"! grep -a -qiE 'COPY .+ FROM stdin' {rp} "
+                    f"&& (grep -a -m1 -E 'INSERT INTO ' {rp} >/dev/null "
+                    f"|| grep -a -m1 -E 'CREATE TABLE' {rp} >/dev/null)"
+                )
+                expect = "INSERT INTO"
+            else:
+                check = (
+                    f"! grep -a -m1 -E 'INSERT INTO ' {rp} >/dev/null "
+                    f"&& (grep -a -qiE 'COPY .+ FROM stdin' {rp} "
+                    f"|| grep -a -m1 -E 'CREATE TABLE' {rp} >/dev/null)"
+                )
+                expect = "COPY"
+            try:
+                style_code, _style_out, _style_err = run_ssh_command(
+                    command=f"bash -lc {shlex.quote(check)}",
+                    timeout=60,
+                    **_ssh_kwargs(ssh),
+                )
+            except Exception:
+                style_code = 0
+            if style_code != 0:
+                remove_remote_path(ssh, remote_path)
+                raise BackupError(
+                    f"Backup file is missing expected {expect} statements for "
+                    f"Data Export Method '{style}'. Retry the backup."
+                )
+
     if keep_on_server:
+        from backend.services.ssh_client import move_remote_path, remote_posix_path
+
+        # If pg_dump staged under a postgres-writable folder, move into the
+        # Server path the user selected so the final location matches the UI.
+        final_remote = (selected_final_path or remote_path).strip()
+        if final_remote and final_remote.rstrip("/") != remote_path.rstrip("/"):
+            if progress_callback:
+                progress_callback(0.90, f"Moving backup into {final_remote}...")
+            try:
+                remote_path = move_remote_path(ssh, remote_path, final_remote)
+            except RuntimeError as exc:
+                remove_remote_path(ssh, remote_path)
+                raise BackupError(str(exc)) from exc
+            dump_bytes = remote_file_size(ssh, remote_path)
         if progress_callback:
             remote_mb = dump_bytes / (1024 * 1024)
             progress_callback(0.95, f"Backup saved on Linux server ({remote_mb:.1f} MB)")
-        return Path(remote_path)
+
+        return remote_posix_path(remote_path)
 
     if progress_callback:
         elapsed = int(time.monotonic() - started)
@@ -989,9 +1228,11 @@ def _mysql_full_via_ssh(
         from backend.services.ssh_client import ensure_remote_backup_dir
 
         try:
+            selected_dir = (request.remote_output_dir or "").strip()
             backup_root = ensure_remote_backup_dir(
                 ssh,
-                request.remote_output_dir or ssh.get("remote_backup_dir"),
+                selected_dir or ssh.get("remote_backup_dir"),
+                allow_fallback=not bool(selected_dir),
             )
         except RuntimeError as exc:
             raise BackupError(str(exc)) from exc
@@ -1072,7 +1313,9 @@ def _mysql_full_via_ssh(
     if keep_on_server:
         if progress_callback:
             progress_callback(0.95, f"Backup saved on Linux server: {remote_path}")
-        return Path(remote_path)
+        from backend.services.ssh_client import remote_posix_path
+
+        return remote_posix_path(remote_path)
 
     if progress_callback:
         progress_callback(0.7, "Downloading MySQL dump to this PC...")
@@ -1564,9 +1807,9 @@ def _oracle_full_via_ssh(
 
     from backend.services.ssh_client import _ssh_kwargs, run_ssh_command
 
-    backup_root = (request.remote_output_dir or ssh.get("remote_backup_dir") or "/mnt/backup").rstrip("/")
+    selected_dir = (request.remote_output_dir or "").strip()
+    backup_root = (selected_dir or ssh.get("remote_backup_dir") or "").rstrip("/")
     remote_name = output_path.name if output_path.suffix else f"{output_path.name}.dmp"
-    remote_path = f"{backup_root}/{remote_name}"
     host = (conn.extra_options or {}).get("db_host") or conn.host
     port = (conn.extra_options or {}).get("db_port") or conn.port
     service = conn.database
@@ -1579,7 +1822,11 @@ def _oracle_full_via_ssh(
     from backend.services.ssh_client import ensure_remote_backup_dir
 
     try:
-        backup_root = ensure_remote_backup_dir(ssh, backup_root)
+        backup_root = ensure_remote_backup_dir(
+            ssh,
+            backup_root or None,
+            allow_fallback=not bool(selected_dir),
+        )
     except RuntimeError as exc:
         raise BackupError(str(exc)) from exc
     remote_path = f"{backup_root}/{remote_name}"
@@ -1602,7 +1849,9 @@ def _oracle_full_via_ssh(
 
     if progress_callback:
         progress_callback(0.95, f"Backup saved on Linux server: {remote_path}")
-    return Path(remote_path)
+    from backend.services.ssh_client import remote_posix_path
+
+    return remote_posix_path(remote_path)
 
 
 def _oracle_current_scn(profile: str) -> str:

@@ -38,7 +38,9 @@ def build_pg_sql_plan(precheck: PgSqlPrecheck, *, scope: str, strategy: str, bat
     kind = _norm(precheck.target_kind)
     label = "SQL Server" if kind == MSSQL else "Oracle"
     lines = [f"[{item.status}] {item.code}: {item.summary}" for item in precheck.checks]
-    lines.append(f"Engine: PostgreSQL to {label}. Rows are inserted with parameterized statements.")
+    source = precheck.source_label or "PostgreSQL"
+    objects = "public tables" if source == "PostgreSQL" else "tables"
+    lines.append(f"Engine: {source} to {label}. Rows are inserted with parameterized statements.")
     if not precheck.ready:
         lines.append("The migration is blocked. Nothing will be copied.")
         if precheck.stop_reason:
@@ -48,7 +50,7 @@ def build_pg_sql_plan(precheck: PgSqlPrecheck, *, scope: str, strategy: str, bat
         if precheck.dest_will_create:
             lines.append(
                 f"Start will create {label} database {precheck.target_database}, then copy "
-                f"public tables from {precheck.source_database}. Users, roles, files, views, and routines are not copied."
+                f"{objects} from {precheck.source_database}. Users, roles, files, views, and routines are not copied."
             )
         lines.append("Objects: " + ", ".join(precheck.tables))
         lines.append("Source data is not changed. Confirm this source, target, and plan before starting.")
@@ -97,6 +99,8 @@ def start_pg_sql_migration(
         cancel=cancel or threading.Event(),
         migration_id=migration_id,
         on_progress=on_progress,
+        source_label=precheck.source_label or "PostgreSQL",
+        adapter=precheck.value_adapter,
     )
     guidance = RECOVERY_GUIDANCE.get(result.status, "")
     if guidance and guidance not in result.summary:

@@ -53,6 +53,10 @@ def destination_copy_name(source_database: str, target_type: str) -> str:
         if cleaned.lower() in _MONGO_SYSTEM:
             cleaned = f"{cleaned}_copy"[:64]
         return cleaned
+    if kind == ORACLE:
+        # Oracle connects by service name / SID (ORCL, XE, FREEPDB1…). Never map a
+        # PostgreSQL/MySQL source database name into that field.
+        return ""
     return name
 
 
@@ -79,11 +83,20 @@ def destination_name_error(name: str, target_type: str) -> str | None:
             )
         if text.lower() in _MSSQL_SYSTEM:
             return f"{text} is a SQL Server system database and cannot be the destination copy."
-    if kind == ORACLE and not _ORACLE_SERVICE.match(text):
-        return (
-            "Enter the Oracle service name. This migration writes into the connected schema "
-            "and does not create a PDB or service."
-        )
+    if kind == ORACLE:
+        if not _ORACLE_SERVICE.match(text):
+            return (
+                "Enter the Oracle service name or SID (for example ORCL, XE, or FREEPDB1). "
+                "This migration writes into the connected schema (the Oracle username) and "
+                "does not create a PDB or service."
+            )
+        # Common mistake: leaving a PostgreSQL system DB name as the Oracle SID.
+        if text.casefold() in {"postgres", "template0", "template1"}:
+            return (
+                f"'{text}' looks like a PostgreSQL database name, not an Oracle service/SID. "
+                "Enter the service name shown by `lsnrctl status` on the Oracle host "
+                "(for example ORCL, BANKDB, or FREEPDB1)."
+            )
     if kind == MONGODB:
         if not _MONGO_SAFE.match(text):
             return (

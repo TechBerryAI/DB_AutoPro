@@ -42,8 +42,13 @@ def run_pg_mysql_migration(
     cancel: threading.Event,
     migration_id: str,
     on_progress=None,
+    source_label: str = "PostgreSQL",
+    adapter=None,
 ) -> MysqlMigrationRun:
-    """Copy public tables.
+    """Copy tables into MySQL.
+
+    ``adapter(value, column)`` converts one source value. The default converts
+    PostgreSQL values; other sources (for example SQL Server) pass their own.
 
     Cancellation is checked before each table and between insert batches.
     A MySQL statement that has already started runs until the server returns it.
@@ -112,14 +117,20 @@ def run_pg_mysql_migration(
                     pending_bytes = 0
                     started = time.monotonic()
                     last_emit = 0.0
-                    _emit(on_progress, done, total, f"{spec.name}: reading rows from PostgreSQL")
+                    _emit(on_progress, done, total, f"{spec.name}: reading rows from {source_label}")
                     for batch in fetch_batches(spec.name, [column.name for column in spec.columns], batch_size, cancel):
                         if cancel.is_set():
                             return _cancelled(target, spec.name, inserted, outcomes, migration_id)
-                        values = [
-                            tuple(adapt_value(value, column.mysql_type) for value, column in zip(row, spec.columns))
-                            for row in batch
-                        ]
+                        if adapter is None:
+                            values = [
+                                tuple(adapt_value(value, column.mysql_type) for value, column in zip(row, spec.columns))
+                                for row in batch
+                            ]
+                        else:
+                            values = [
+                                tuple(adapter(value, column) for value, column in zip(row, spec.columns))
+                                for row in batch
+                            ]
                         # Keep each INSERT below the server's max_allowed_packet, so a batch of wide rows
                         # cannot drop the connection.
                         for chunk in _chunks_by_size(values, packet_budget):
@@ -214,7 +225,11 @@ def run_pg_mysql_migration(
             migration_id,
         )
     status = "Completed with warnings" if any(item.action in {"skipped", "dropped"} for item in outcomes) else "Completed and verified"
-    summary = "MySQL row counts match the PostgreSQL source." if status == "Completed and verified" else "The MySQL migration finished with tables skipped or replaced."
+    summary = (
+        f"MySQL row counts match the {source_label} source."
+        if status == "Completed and verified"
+        else "The MySQL migration finished with tables skipped or replaced."
+    )
     if scope == SCOPE_SCHEMA and status == "Completed and verified":
         summary = "MySQL tables were created. No rows were copied."
     return _finish(status, summary, outcomes, migration_id)

@@ -14,6 +14,13 @@ from desktop.theme import ThemeManager
 from desktop.window_icon import schedule_window_icon
 
 
+def _dialog_theme(theme: ThemeManager) -> ThemeManager:
+    """Dialogs always use the Windows light palette, even when the app pref is dark."""
+    if getattr(theme, "is_light", True):
+        return theme
+    return ThemeManager.classic_light()
+
+
 def _center(window: ctk.CTkToplevel, width: int, height: int) -> None:
     window.update_idletasks()
     screen_w = window.winfo_screenwidth()
@@ -36,18 +43,19 @@ class Modal(ctk.CTkToplevel):
         height: int = 220,
     ) -> None:
         super().__init__(master)
+        theme = _dialog_theme(theme)
         self.theme = theme
         self.title(title)
         self.resizable(False, False)
-        self.configure(fg_color=theme.c("surface"))
+        self.configure(fg_color=theme.c("bg_dialog"))
         schedule_window_icon(self)
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Escape>", lambda _e: self._on_close())
         _center(self, width, height)
         self.grid_columnconfigure(0, weight=1)
-        self.body = ctk.CTkFrame(self, fg_color="transparent")
-        self.body.grid(row=0, column=0, sticky="nsew", padx=theme.spacing("xl"), pady=theme.spacing("lg"))
+        self.body = ctk.CTkFrame(self, fg_color=theme.c("bg_dialog"), corner_radius=0)
+        self.body.grid(row=0, column=0, sticky="nsew", padx=theme.spacing("md"), pady=theme.spacing("md"))
         self.body.grid_columnconfigure(0, weight=1)
         self.after(10, self._focus)
 
@@ -80,20 +88,22 @@ def confirm(
     confirm_fg: str | None = None,
     confirm_hover: str | None = None,
     cancel_fg: str | None = None,
+    height: int = 200,
 ) -> Modal:
-    dialog = Modal(master, theme, title=title, height=240)
+    theme = _dialog_theme(theme)
+    dialog = Modal(master, theme, title=title, height=max(180, int(height)))
     ctk.CTkLabel(
         dialog.body,
         text=title,
-        font=role_font(theme, "section"),
-        text_color=theme.c("text_primary"),
+        font=theme.font(15),
+        text_color=theme.c("text_heading"),
         anchor="w",
     ).grid(row=0, column=0, columnspan=2, sticky="ew")
     ctk.CTkLabel(
         dialog.body,
         text=message,
-        font=role_font(theme, "body"),
-        text_color=theme.c("text_secondary"),
+        font=theme.font(9),
+        text_color=theme.c("text_primary"),
         wraplength=380,
         justify="left",
         anchor="w",
@@ -116,24 +126,17 @@ def confirm(
 
     actions = ctk.CTkFrame(dialog.body, fg_color="transparent")
     actions.grid(row=2, column=0, columnspan=2, sticky="e")
-    if cancel_text:
-        # Default Cancel text to app logo navy (matches DataAutomationPro.ico).
-        cancel_btn = ghost_button(actions, theme, text=cancel_text, command=_reject)
-        cancel_btn.configure(
-            text_color=cancel_fg or "#111827",
-            hover_color="#E8EEF5",
-        )
-        cancel_btn.pack(side="left", padx=(0, theme.spacing("sm")))
+    from desktop.win_widgets import win_button, win_default_button
+
     if destructive:
-        btn = danger_button(actions, theme, text=confirm_text, command=_accept)
+        btn = win_button(actions, theme, text=confirm_text, command=_accept, width=90)
+        btn.configure(text_color=theme.c("error"))
     else:
-        btn = primary_button(actions, theme, text=confirm_text, command=_accept)
-        if confirm_fg:
-            btn.configure(
-                fg_color=confirm_fg,
-                hover_color=confirm_hover or confirm_fg,
-            )
-    btn.pack(side="left")
+        btn = win_default_button(actions, theme, text=confirm_text, command=_accept, width=90)
+    btn.pack(side="left", padx=(0, 6))
+    if cancel_text:
+        cancel_btn = win_button(actions, theme, text=cancel_text, command=_reject, width=75)
+        cancel_btn.pack(side="left")
     return dialog
 
 
@@ -148,6 +151,7 @@ def detail_panel(
     accent: str | None = None,
 ) -> Modal:
     """Centred detail dialog. body(container) fills the scroll area."""
+    theme = _dialog_theme(theme)
     dialog = Modal(master, theme, title=title, width=width, height=420)
     dialog.resizable(True, True)
     ctk.CTkLabel(
@@ -231,16 +235,89 @@ def alert(
     title: str,
     message: str,
     button_text: str = "OK",
+    height: int = 280,
+    success: bool = False,
+    disconnect: bool = False,
 ) -> Modal:
-    return confirm(
-        master,
-        theme,
-        title=title,
-        message=message,
-        confirm_text=button_text,
-        cancel_text="",
-        on_confirm=None,
+    """Simple OK dialog (white textbox-style popup) for connect/disconnect notices.
+
+    Always uses a white surface so the dialog stays readable in the classic shell
+    even when the app theme preference is dark.
+    Connect success → green; disconnect → orange/red; errors → red.
+    """
+    theme = _dialog_theme(theme)
+    dialog = Modal(master, theme, title=title, width=460, height=max(220, int(height)))
+    # Windows dialog surface (tokenized — light content box).
+    try:
+        dialog.configure(fg_color=theme.c("bg_dialog"))
+    except Exception:
+        pass
+
+    if disconnect:
+        title_color = theme.c("error")
+        body_ink = theme.c("text_primary")
+        tone_btn = "error"
+    elif success:
+        title_color = theme.c("success")
+        body_ink = theme.c("text_primary")
+        tone_btn = "success"
+    else:
+        title_color = theme.c("error")
+        body_ink = theme.c("text_secondary")
+        tone_btn = "error"
+
+    ctk.CTkLabel(
+        dialog.body,
+        text=title,
+        font=role_font(theme, "section"),
+        text_color=title_color,
+        anchor="w",
+    ).grid(row=0, column=0, sticky="ew")
+
+    # Scrollable text area so long connect/SSH messages stay readable.
+    box = ctk.CTkTextbox(
+        dialog.body,
+        height=max(110, int(height) - 130),
+        font=role_font(theme, "body"),
+        fg_color=theme.c("surface"),
+        text_color=body_ink,
+        border_width=1,
+        border_color=theme.c("border_entry"),
+        corner_radius=0,
+        wrap="word",
+        activate_scrollbars=True,
     )
+    box.grid(row=1, column=0, sticky="nsew", pady=(theme.spacing("sm"), theme.spacing("lg")))
+    box.insert("1.0", message)
+    box.configure(state="disabled")
+    dialog.body.grid_rowconfigure(1, weight=1)
+
+    def _close() -> None:
+        dialog._on_close()
+
+    dialog.protocol("WM_DELETE_WINDOW", _close)
+    dialog.bind("<Escape>", lambda _e: _close())
+    dialog.bind("<Return>", lambda _e: _close())
+
+    actions = ctk.CTkFrame(dialog.body, fg_color="transparent")
+    actions.grid(row=2, column=0, sticky="e")
+    btn = primary_button(actions, theme, text=button_text, command=_close)
+    if tone_btn == "success":
+        btn.configure(
+            fg_color=theme.c("btn_fill"),
+            hover_color=theme.c("success_muted"),
+            border_color=theme.c("success"),
+            text_color=theme.c("success"),
+        )
+    elif tone_btn == "error" and disconnect:
+        btn.configure(
+            fg_color=theme.c("btn_fill"),
+            hover_color=theme.c("error_muted"),
+            border_color=theme.c("error"),
+            text_color=theme.c("error"),
+        )
+    btn.pack(side="left")
+    return dialog
 
 
 class Drawer(ctk.CTkFrame):

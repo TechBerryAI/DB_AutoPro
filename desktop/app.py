@@ -142,6 +142,9 @@ class DatabaseAutomationApp(ctk.CTk):
         self.employee = employee
         self.disconnect_requested = False
         self.theme_manager = ThemeManager()
+        # Classic SSMS shell is always light; embedded pages must match (do not
+        # reuse the user's saved dark theme or content stays black).
+        self._classic_light_theme = ThemeManager.classic_light()
         self.views: dict[str, ctk.CTkFrame] = {}
         self.nav_buttons: dict[str, ctk.CTkButton] = {}
         self._servers_sub_buttons: dict[str, ctk.CTkButton] = {}
@@ -849,8 +852,9 @@ class DatabaseAutomationApp(ctk.CTk):
         connection: ConnectionResult,
         *,
         navigate_to: str | None = "databases",
-    ) -> None:
+    ) -> bool:
         from backend.services.ssh_host_keys import SshHostKeyError
+        from desktop.overlay import alert
 
         close_ssh_tunnel()
         apply_connection(connection)
@@ -858,13 +862,40 @@ class DatabaseAutomationApp(ctk.CTk):
             effective = open_ssh_tunnel(connection)
         except SshHostKeyError as exc:
             self.append_log(str(exc), "ERROR")
+            alert(
+                self,
+                self._t,
+                title="Server is not connecting",
+                message=(
+                    f"Could not connect to '{connection.name}'.\n"
+                    f"Host: {connection.host}:{connection.port}\n\n"
+                    f"{exc}"
+                ),
+                height=340,
+            )
             from desktop.ssh_host_trust import maybe_offer_host_key_trust
 
             maybe_offer_host_key_trust(self, exc)
-            return
+            return False
+        except Exception as exc:
+            detail = str(exc).strip() or "Connection failed."
+            self.append_log(detail, "ERROR")
+            alert(
+                self,
+                self._t,
+                title="Server is not connecting",
+                message=(
+                    f"Could not connect to '{connection.name}'.\n"
+                    f"Host: {connection.host}:{connection.port}\n\n"
+                    f"{detail}"
+                ),
+                height=340,
+            )
+            return False
         # Re-apply so DB uses the tunnel bind address while SSH extras keep the real host.
         apply_connection(effective)
         self.set_connection(effective, navigate_to=navigate_to)
+        return True
 
     def set_connection(
         self,
@@ -1517,6 +1548,11 @@ class DatabaseAutomationApp(ctk.CTk):
                 self.content.grid(row=0, column=0, columnspan=3, sticky="nsew")
                 self.content.configure(fg_color="#F4F7FB")
                 self.view_container.configure(fg_color="#F4F7FB")
+                # Keep CTk widgets (entries, scrollbars) light inside the classic shell.
+                try:
+                    ctk.set_appearance_mode("light")
+                except Exception:
+                    pass
                 workspace = self.views.get("workspace")
                 if workspace is not None and hasattr(workspace, "_install_native_menu"):
                     workspace._install_native_menu()
@@ -1524,6 +1560,10 @@ class DatabaseAutomationApp(ctk.CTk):
                 self.content.grid(row=0, column=2, sticky="nsew")
                 self.content.configure(fg_color=self._t.c("bg_content"))
                 self.view_container.configure(fg_color=self._t.c("bg_content"))
+                try:
+                    ctk.set_appearance_mode(self._t.colors.get("appearance_mode", "dark"))
+                except Exception:
+                    pass
                 try:
                     self.configure(menu="")
                 except Exception:
@@ -1664,7 +1704,14 @@ class DatabaseAutomationApp(ctk.CTk):
         if key == "audit":
             kwargs["auto_action"] = "audit"
 
-        page = view_cls(parent, self.theme_manager, **kwargs)
+        # Classic workspace chrome is always light (Riya SSMS shell). Build
+        # embedded pages with a light ThemeManager so Settings/Backup/etc. are
+        # not black when the user's saved preference is dark.
+        page = view_cls(parent, self._classic_light_theme, **kwargs)
+        try:
+            page.configure(fg_color=self._classic_light_theme.c("bg_content"))
+        except Exception:
+            pass
         return page
 
     def navigate(self, key: str, *, log: bool = True, view_extra: dict | None = None) -> None:
@@ -1768,6 +1815,7 @@ class DatabaseAutomationApp(ctk.CTk):
                         )
                         kwargs["disconnect_callback"] = self.clear_connection
                         kwargs["sign_out_callback"] = self._sign_out
+                        kwargs["saved_servers_changed_callback"] = self._on_saved_connection_changed
                     elif view_cls is DashboardView:
                         kwargs["navigate_callback"] = self.navigate
                         kwargs["employee"] = self.employee
@@ -1948,6 +1996,12 @@ class DatabaseAutomationApp(ctk.CTk):
     def _apply_theme(self, theme_name: str) -> None:
         t = self._t
         current = self._active_nav or "dashboard"
+        try:
+            from desktop.theme import apply_immersive_dark_titlebar
+
+            apply_immersive_dark_titlebar(self, dark=not t.is_light)
+        except Exception:
+            pass
         try:
             self.configure(fg_color=t.c("bg_app"))
             sidebar_bg = t.sc("bg_sidebar") if t.is_light else t.c("bg_sidebar")

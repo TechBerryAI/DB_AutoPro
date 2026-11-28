@@ -5,7 +5,7 @@ from __future__ import annotations
 import customtkinter as ctk
 
 from desktop.constants import APP_NAME
-from desktop.design_system import font, ghost_button, primary_button, secondary_button
+from desktop.design_system import card, primary_button
 from desktop.employee_store import EmployeeSession, authenticate_employee, register_employee
 from desktop.theme import (
     ThemeManager,
@@ -13,24 +13,19 @@ from desktop.theme import (
     load_last_password,
     load_last_username,
     load_remember_password,
-    load_saved_theme,
     save_last_credentials,
     save_last_username,
 )
+from desktop.win_widgets import win_button, win_check, win_entry, win_page_header
 from desktop.window_icon import prepare_ctk_shutdown, schedule_window_icon
 
-ENTRY_HEIGHT = 36
-BODY_PAD_X = 28
-BODY_PAD_Y = 24
+BODY_PAD_X = 16
+BODY_PAD_Y = 12
 FORM_WIDTH = 360
-# Matches deployment/assets/DataAutomationPro.ico (navy / dark blue).
-LOGO_NAVY = "#111827"
-LOGO_NAVY_HOVER = "#1E293B"
-LOGO_NAVY_MUTED = "#E8EEF5"
 _MODE_SIZES = {
-    "login": (420, 520),
-    "register": (420, 680),
-    "success": (420, 400),
+    "login": (440, 480),
+    "register": (440, 620),
+    "success": (440, 360),
 }
 
 
@@ -42,11 +37,12 @@ class AuthDialog(ctk.CTk):
         self.session: EmployeeSession | None = None
         self._mode = "login"
         self._prefill_username = ""
-        self.theme = ThemeManager(load_saved_theme())
+        # Sign-in gate always uses Windows 10 light chrome (not saved dark prefs).
+        self.theme = ThemeManager("light")
         self._remember_var = ctk.BooleanVar(value=True)
 
         self.title(f"{APP_NAME} — Sign in")
-        self.configure(fg_color=self.theme.c("bg_app"))
+        self.configure(fg_color=self.theme.c("bg_dialog"))
         self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         schedule_window_icon(self)
@@ -60,7 +56,7 @@ class AuthDialog(ctk.CTk):
             return
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
-        width, height = _MODE_SIZES.get(self._mode, (420, 520))
+        width, height = _MODE_SIZES.get(self._mode, (440, 480))
         width = min(width, screen_w - 40)
         height = min(height, screen_h - 60)
         x = max(0, (screen_w - width) // 2)
@@ -72,36 +68,28 @@ class AuthDialog(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        outer = ctk.CTkFrame(self, fg_color=self.theme.c("bg_app"), corner_radius=0)
+        outer = ctk.CTkFrame(self, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
         outer.grid(row=0, column=0, sticky="nsew")
         outer.grid_columnconfigure(0, weight=1)
         outer.grid_rowconfigure(0, weight=1)
 
-        # Surface card — 1px border, sm radius; no decorative accent strip.
-        self.card = ctk.CTkFrame(
-            outer,
-            fg_color=self.theme.c("surface"),
-            corner_radius=self.theme.radius("sm"),
-            border_width=1,
-            border_color=self.theme.c("border"),
-            width=FORM_WIDTH + BODY_PAD_X * 2,
-        )
-        self.card.grid(row=0, column=0, padx=28, pady=28)
-        self.card.grid_propagate(True)
+        shell, body = card(outer, self.theme, title="Account")
+        shell.grid(row=0, column=0, padx=20, pady=20, sticky="nsew")
+        body.grid_columnconfigure(0, weight=1)
 
-        self.form_frame = ctk.CTkFrame(self.card, fg_color="transparent")
-        self.form_frame.pack(fill="both", expand=True, padx=BODY_PAD_X, pady=(BODY_PAD_Y, 8))
+        self.form_frame = ctk.CTkFrame(body, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+        self.form_frame.pack(fill="both", expand=True)
 
         self.status_label = ctk.CTkLabel(
-            self.card,
+            body,
             text="",
-            font=font(self.theme, 12),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_secondary"),
             wraplength=FORM_WIDTH,
             justify="left",
             anchor="w",
         )
-        self.status_label.pack(fill="x", padx=BODY_PAD_X, pady=(0, BODY_PAD_Y))
+        self.status_label.pack(fill="x", pady=(8, 0))
 
     def _clear_form(self) -> None:
         for child in list(self.form_frame.winfo_children()):
@@ -111,60 +99,36 @@ class AuthDialog(ctk.CTk):
                 pass
 
     def _brand_mark(self) -> None:
-        """Compact product mark — same navy as the window logo."""
         ctk.CTkLabel(
             self.form_frame,
             text="DB Automation Pro",
-            font=font(self.theme, 12, weight="bold"),
-            text_color=LOGO_NAVY,
+            font=self.theme.font(9, weight="bold"),
+            text_color=self.theme.c("text_secondary"),
             anchor="w",
-        ).pack(fill="x", pady=(0, 16))
+        ).pack(fill="x", pady=(0, 8))
 
     def _header(self, title: str, subtitle: str) -> None:
-        ctk.CTkLabel(
-            self.form_frame,
-            text=title,
-            font=font(self.theme, 20, weight="bold"),
-            text_color=LOGO_NAVY,
-            anchor="w",
-            wraplength=FORM_WIDTH,
-            justify="left",
-        ).pack(fill="x", pady=(0, 4))
-        ctk.CTkLabel(
-            self.form_frame,
-            text=subtitle,
-            font=font(self.theme, 12),
-            text_color=self.theme.c("text_muted"),
-            anchor="w",
-            wraplength=FORM_WIDTH,
-            justify="left",
-        ).pack(fill="x", pady=(0, 18))
+        win_page_header(self.form_frame, self.theme, title, subtitle=subtitle).pack(
+            anchor="w", fill="x", pady=(0, 12)
+        )
 
     def _field_label(self, text: str) -> None:
         ctk.CTkLabel(
             self.form_frame,
             text=text,
-            font=font(self.theme, 11),
-            text_color=self.theme.c("text_secondary"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
             anchor="w",
-        ).pack(fill="x", pady=(8, 4))
+        ).pack(fill="x", pady=(8, 2))
 
     def _entry(self, *, placeholder: str, show: str | None = None) -> ctk.CTkEntry:
-        kwargs: dict = {
-            "width": FORM_WIDTH,
-            "height": ENTRY_HEIGHT,
-            "placeholder_text": placeholder,
-            "corner_radius": self.theme.radius("sm"),
-            "fg_color": self.theme.c("bg_input"),
-            "border_color": self.theme.c("border"),
-            "border_width": 1,
-            "text_color": self.theme.c("text_primary"),
-            "placeholder_text_color": self.theme.c("text_muted"),
-            "font": font(self.theme, 13),
-        }
-        if show is not None:
-            kwargs["show"] = show
-        entry = ctk.CTkEntry(self.form_frame, **kwargs)
+        entry = win_entry(
+            self.form_frame,
+            self.theme,
+            placeholder=placeholder,
+            width=FORM_WIDTH,
+            show=show,
+        )
         entry.pack(fill="x")
         return entry
 
@@ -177,72 +141,62 @@ class AuthDialog(ctk.CTk):
     ) -> tuple[ctk.CTkEntry, ctk.CTkButton]:
         self._field_label(label)
 
-        row = ctk.CTkFrame(self.form_frame, fg_color="transparent")
+        row = ctk.CTkFrame(self.form_frame, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
         row.pack(fill="x")
 
-        kwargs: dict = {
-            "height": ENTRY_HEIGHT,
-            "placeholder_text": placeholder,
-            "corner_radius": self.theme.radius("sm"),
-            "fg_color": self.theme.c("bg_input"),
-            "border_color": self.theme.c("border"),
-            "border_width": 1,
-            "text_color": self.theme.c("text_primary"),
-            "placeholder_text_color": self.theme.c("text_muted"),
-            "font": font(self.theme, 13),
-            "show": "•",
-        }
-        entry = ctk.CTkEntry(row, **kwargs)
+        entry = win_entry(
+            row,
+            self.theme,
+            placeholder=placeholder,
+            width=FORM_WIDTH - 90,
+            show="*",
+        )
         entry.pack(side="left", fill="x", expand=True)
 
-        toggle = secondary_button(
+        toggle = win_button(
             row,
             self.theme,
             text="Show",
-            height=ENTRY_HEIGHT,
-            width=64,
+            width=75,
             command=lambda: self._toggle_password_visibility(entry, toggle),
-        )
-        toggle.configure(
-            corner_radius=self.theme.radius("sm"),
-            font=font(self.theme, 11),
-            text_color=self.theme.c("text_secondary"),
         )
         toggle.pack(side="left", padx=(8, 0))
         return entry, toggle
 
     def _toggle_password_visibility(self, entry: ctk.CTkEntry, button: ctk.CTkButton) -> None:
         visible = entry.cget("show") == ""
-        entry.configure(show="" if not visible else "•")
+        entry.configure(show="" if not visible else "*")
         button.configure(text="Hide" if not visible else "Show")
 
     def _set_status(self, message: str, level: str = "info") -> None:
         colors = {
-            "info": self.theme.c("text_muted"),
+            "info": self.theme.c("text_secondary"),
             "error": self.theme.c("error"),
             "success": self.theme.c("success"),
             "warning": self.theme.c("warning"),
         }
         self.status_label.configure(
             text=message,
-            text_color=colors.get(level, self.theme.c("text_muted")),
+            text_color=colors.get(level, self.theme.c("text_secondary")),
         )
 
-    def _add_back_row(self) -> None:
-        back = ghost_button(
+    def _link_button(self, text: str, command) -> ctk.CTkButton:
+        btn = ctk.CTkButton(
             self.form_frame,
-            self.theme,
-            text="←  Back to sign in",
-            command=self._show_login,
-            height=28,
-        )
-        back.configure(
-            text_color=LOGO_NAVY,
-            hover_color=LOGO_NAVY_MUTED,
-            font=font(self.theme, 12),
+            text=text,
+            command=command,
+            height=23,
+            corner_radius=0,
+            fg_color="transparent",
+            hover_color=self.theme.c("primary_muted"),
+            text_color=self.theme.c("text_link"),
+            font=self.theme.font(9),
             anchor="w",
         )
-        back.pack(fill="x", pady=(0, 8))
+        return btn
+
+    def _add_back_row(self) -> None:
+        self._link_button("←  Back to sign in", self._show_login).pack(fill="x", pady=(0, 8))
 
     def _show_login(self, *, prefill_username: str | None = None) -> None:
         self._mode = "login"
@@ -268,23 +222,17 @@ class AuthDialog(ctk.CTk):
         if saved_password and username and last_user.lower() == username.lower():
             self.login_pass.delete(0, "end")
             self.login_pass.insert(0, saved_password)
-        self.login_pass.configure(show="•")
+        self.login_pass.configure(show="*")
         login_pass_toggle.configure(text="Show")
 
         self._remember_var = ctk.BooleanVar(value=load_remember_password())
-        ctk.CTkCheckBox(
+        win_check(
             self.form_frame,
+            self.theme,
             text="Remember password on this workstation",
             variable=self._remember_var,
-            font=font(self.theme, 12),
-            text_color=self.theme.c("text_secondary"),
-            fg_color=LOGO_NAVY,
-            hover_color=LOGO_NAVY_HOVER,
-            border_color=self.theme.c("border"),
-            checkmark_color="#FFFFFF",
-            corner_radius=4,
             command=self._on_remember_toggled,
-        ).pack(anchor="w", pady=(14, 0))
+        ).pack(anchor="w", pady=(12, 0))
 
         self.login_user.bind("<KeyRelease>", lambda _e: self._persist_login_draft())
         self.login_pass.bind("<KeyRelease>", lambda _e: self._persist_login_draft())
@@ -295,30 +243,13 @@ class AuthDialog(ctk.CTk):
             self.theme,
             text="Sign in",
             command=self._on_login,
-            height=36,
             width=FORM_WIDTH,
         )
-        self.login_btn.configure(
-            corner_radius=self.theme.radius("sm"),
-            fg_color=LOGO_NAVY,
-            hover_color=LOGO_NAVY_HOVER,
-            text_color="#FFFFFF",
-        )
-        self.login_btn.pack(fill="x", pady=(20, 8))
+        self.login_btn.pack(fill="x", pady=(16, 8))
 
-        create = ghost_button(
-            self.form_frame,
-            self.theme,
-            text="New here? Create an account",
-            command=self._show_register,
-            height=32,
+        self._link_button("New here? Create an account", self._show_register).pack(
+            fill="x", pady=(2, 0)
         )
-        create.configure(
-            text_color=LOGO_NAVY,
-            hover_color=LOGO_NAVY_MUTED,
-            font=font(self.theme, 12),
-        )
-        create.pack(fill="x", pady=(2, 0))
 
         self.bind("<Return>", lambda _e: self._on_login())
         if username:
@@ -364,35 +295,15 @@ class AuthDialog(ctk.CTk):
             "Confirm password", placeholder="Re-enter password"
         )
 
-        register_btn = primary_button(
+        primary_button(
             self.form_frame,
             self.theme,
             text="Create account",
             command=self._on_register,
-            height=36,
             width=FORM_WIDTH,
-        )
-        register_btn.configure(
-            corner_radius=self.theme.radius("sm"),
-            fg_color=LOGO_NAVY,
-            hover_color=LOGO_NAVY_HOVER,
-            text_color="#FFFFFF",
-        )
-        register_btn.pack(fill="x", pady=(18, 8))
+        ).pack(fill="x", pady=(16, 8))
 
-        back = ghost_button(
-            self.form_frame,
-            self.theme,
-            text="←  Back to sign in",
-            command=self._show_login,
-            height=32,
-        )
-        back.configure(
-            text_color=LOGO_NAVY,
-            hover_color=LOGO_NAVY_MUTED,
-            font=font(self.theme, 12),
-        )
-        back.pack(fill="x", pady=(2, 4))
+        self._link_button("←  Back to sign in", self._show_login).pack(fill="x", pady=(2, 4))
 
         self.bind("<Return>", lambda _e: self._on_register())
         self.reg_name.focus_set()
@@ -409,54 +320,46 @@ class AuthDialog(ctk.CTk):
         badge = ctk.CTkFrame(
             self.form_frame,
             fg_color=self.theme.c("success_muted"),
-            corner_radius=self.theme.radius("sm"),
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border"),
+            border_color=self.theme.c("success"),
         )
-        badge.pack(fill="x", pady=(4, 16))
+        badge.pack(fill="x", pady=(4, 12))
         ctk.CTkLabel(
             badge,
-            text="●  Account created",
-            font=font(self.theme, 12, weight="bold"),
+            text="Account created",
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("success"),
             anchor="w",
-        ).pack(anchor="w", padx=12, pady=10)
+        ).pack(anchor="w", padx=8, pady=6)
 
         ctk.CTkLabel(
             self.form_frame,
             text="You're ready to sign in",
-            font=font(self.theme, 18, weight="bold"),
-            text_color=LOGO_NAVY,
+            font=self.theme.font(12, weight="bold"),
+            text_color=self.theme.c("text_heading"),
             anchor="w",
-        ).pack(fill="x", pady=(0, 6))
+        ).pack(fill="x", pady=(0, 4))
         ctk.CTkLabel(
             self.form_frame,
             text=(
                 f"{full_name} ({username}) is registered on this workstation.\n"
                 "Sign in to open the operations console."
             ),
-            font=font(self.theme, 12),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_secondary"),
             justify="left",
             wraplength=FORM_WIDTH,
             anchor="w",
-        ).pack(fill="x", pady=(0, 20))
+        ).pack(fill="x", pady=(0, 16))
 
-        done = primary_button(
+        primary_button(
             self.form_frame,
             self.theme,
             text="Back to sign in",
             command=lambda: self._show_login(prefill_username=username),
-            height=36,
             width=FORM_WIDTH,
-        )
-        done.configure(
-            corner_radius=self.theme.radius("sm"),
-            fg_color=LOGO_NAVY,
-            hover_color=LOGO_NAVY_HOVER,
-            text_color="#FFFFFF",
-        )
-        done.pack(fill="x")
+        ).pack(fill="x")
 
         self.unbind("<Return>")
         self.after(20, self._fit_window)

@@ -54,6 +54,18 @@ class OracleConnector(BaseConnector):
                 f"Oracle service '{service}' was not found on {endpoint}. "
                 "Check Database / Service (e.g. BANKDB, orclpdb1)."
             )
+        if (
+            "ora-12505" in low
+            or "dpy-6003" in low
+            or "is not registered with the listener" in low
+            or ("sid" in low and "not registered" in low)
+        ):
+            return (
+                f"Oracle SID/service '{service}' is not registered with the listener on {endpoint}. "
+                "On Migration, set 'Oracle service / SID' to the real service name from "
+                "`lsnrctl status` (for example ORCL, XE, FREEPDB1) — not the PostgreSQL "
+                "database name. Use the same Database/Service value that works on the Servers page."
+            )
         return f"Oracle connection failed ({endpoint}): {detail}"
 
     def _dsn_candidates(self, oracledb: Any) -> list[tuple[str, str]]:

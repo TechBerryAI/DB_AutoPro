@@ -58,7 +58,7 @@ class ReportsView(BaseView):
         self._pending_report = False
         self._updating_filters = False
         self._last_report_at: datetime | None = None
-        self.configure(fg_color=theme.c("bg_content"))
+        self.configure(fg_color=theme.c("bg_dialog"), corner_radius=0)
         self._build_ui()
         self.after(200, self.generate_report)
 
@@ -72,34 +72,28 @@ class ReportsView(BaseView):
         scroll.grid(row=0, column=0, sticky="nsew")
         scroll.grid_columnconfigure(0, weight=1)
 
-        from desktop.ops_widgets import page_header
+        from desktop.win_widgets import win_combo, win_group_box, win_page_header
 
-        title_wrap = ctk.CTkFrame(scroll, fg_color="transparent")
-        title_wrap.pack(fill="x", padx=24, pady=(16, 0))
-        page_header(
+        title_wrap = ctk.CTkFrame(scroll, fg_color="transparent", corner_radius=0)
+        title_wrap.pack(fill="x", padx=12, pady=(10, 6))
+        win_page_header(
             title_wrap,
             self.theme,
             "Reports",
             subtitle="Operational summaries across backups, restores, and jobs.",
-        )
+        ).pack(anchor="w")
 
         # Connection status strip (filled when a report is generated)
-        self._header_wrap = ctk.CTkFrame(scroll, fg_color="transparent")
-        self._header_wrap.pack(fill="x", padx=24, pady=(0, 12))
-        self._header_inner = ctk.CTkFrame(self._header_wrap, fg_color="transparent")
+        self._header_wrap = ctk.CTkFrame(scroll, fg_color="transparent", corner_radius=0)
+        self._header_wrap.pack(fill="x", padx=12, pady=(0, 8))
+        self._header_inner = ctk.CTkFrame(self._header_wrap, fg_color="transparent", corner_radius=0)
         self._header_inner.pack(fill="x")
 
         # Filters
-        filter_card = ctk.CTkFrame(
-            scroll,
-            corner_radius=self.theme.radius("md"),
-            fg_color=self.theme.c("bg_card"),
-            border_width=1,
-            border_color=self.theme.c("border"),
-        )
-        filter_card.pack(fill="x", padx=24, pady=(0, 12))
-        filter_inner = ctk.CTkFrame(filter_card, fg_color="transparent")
-        filter_inner.pack(fill="x", padx=16, pady=14)
+        filter_card, filter_body = win_group_box(scroll, self.theme, title="Filters")
+        filter_card.pack(fill="x", padx=12, pady=(0, 8))
+        filter_inner = ctk.CTkFrame(filter_body, fg_color="transparent", corner_radius=0)
+        filter_inner.pack(fill="x")
         filter_inner.grid_columnconfigure((1, 3, 5, 7, 9), weight=1)
 
         specs = [
@@ -111,27 +105,20 @@ class ReportsView(BaseView):
         ]
         for key, label, values, col in specs:
             ctk.CTkLabel(
-                filter_inner, text=label, font=_font(weight="bold"), text_color=self.theme.c("text_muted")
+                filter_inner, text=f"{label}:", font=_font(), text_color=self.theme.c("text_primary")
             ).grid(
                 row=0, column=col, sticky="w", padx=(0, 6)
             )
             var = ctk.StringVar(value=values[0])
             self._filter_vars[key] = var
             cmd = self._on_date_range_changed if key == "date_range" else None
-            cb = ctk.CTkComboBox(
+            cb = win_combo(
                 filter_inner,
+                self.theme,
                 values=values,
                 variable=var,
-                height=32,
-                font=_font(),
-                fg_color=self.theme.c("bg_input"),
-                border_color=self.theme.c("border"),
-                button_color=self.theme.c("bg_elevated"),
-                button_hover_color=self.theme.c("bg_card_hover"),
-                dropdown_fg_color=self.theme.c("bg_card"),
-                dropdown_text_color=self.theme.c("text_primary"),
-                text_color=self.theme.c("text_primary"),
                 command=cmd,
+                width=110,
             )
             cb.grid(row=0, column=col + 1, sticky="ew", padx=(0, 12))
             self._filter_combos[key] = cb
@@ -142,12 +129,12 @@ class ReportsView(BaseView):
         self._date_from_var = ctk.StringVar(value=default_from)
         self._date_to_var = ctk.StringVar(value=default_to)
 
-        self._custom_date_row = ctk.CTkFrame(filter_card, fg_color="transparent")
+        self._custom_date_row = ctk.CTkFrame(filter_body, fg_color="transparent", corner_radius=0)
         ctk.CTkLabel(
             self._custom_date_row,
-            text="From",
-            font=_font(weight="bold"),
-            text_color=self.theme.c("text_muted"),
+            text="From:",
+            font=_font(),
+            text_color=self.theme.c("text_primary"),
         ).pack(side="left", padx=(0, 6))
         self._date_from_picker = DatePicker(
             self._custom_date_row,
@@ -159,9 +146,9 @@ class ReportsView(BaseView):
 
         ctk.CTkLabel(
             self._custom_date_row,
-            text="To",
-            font=_font(weight="bold"),
-            text_color=self.theme.c("text_muted"),
+            text="To:",
+            font=_font(),
+            text_color=self.theme.c("text_primary"),
         ).pack(side="left", padx=(0, 6))
         self._date_to_picker = DatePicker(
             self._custom_date_row,
@@ -172,21 +159,23 @@ class ReportsView(BaseView):
         self._date_to_picker.pack(side="left")
 
         # Toolbar + view toggle
-        toolbar = ctk.CTkFrame(scroll, fg_color="transparent")
-        toolbar.pack(fill="x", padx=24, pady=(0, 12))
+        toolbar = ctk.CTkFrame(scroll, fg_color="transparent", corner_radius=0)
+        toolbar.pack(fill="x", padx=12, pady=(0, 8))
 
         toggle = ctk.CTkSegmentedButton(
             toolbar,
             values=["Dashboard View", "Raw Report"],
             variable=self._view_mode,
             command=self._on_view_toggle,
-            font=_font(weight="bold"),
-            height=36,
-            fg_color=self.theme.c("bg_elevated"),
+            font=_font(),
+            height=26,
+            corner_radius=0,
+            border_width=1,
+            fg_color=self.theme.c("border_button"),
             selected_color=self.theme.c("primary"),
             selected_hover_color=self.theme.c("primary_hover"),
-            unselected_color=self.theme.c("bg_card"),
-            unselected_hover_color=self.theme.c("bg_card_hover"),
+            unselected_color=self.theme.c("btn_fill"),
+            unselected_hover_color=self.theme.c("btn_hover_fill"),
             text_color=self.theme.c("text_primary"),
         )
         toggle.pack(side="left")
@@ -207,19 +196,12 @@ class ReportsView(BaseView):
         refresh_btn.pack(side="left", padx=(0, 8))
         self._generate_btn = refresh_btn
 
-        export_menu = ctk.CTkOptionMenu(
+        export_menu = win_combo(
             actions,
+            self.theme,
             values=["Export CSV", "Export PDF"],
             command=self._on_export_action,
-            height=36,
-            width=140,
-            font=_font(weight="bold"),
-            fg_color=self.theme.c("bg_card"),
-            button_color=self.theme.c("bg_elevated"),
-            button_hover_color=self.theme.c("bg_card_hover"),
-            dropdown_fg_color=self.theme.c("bg_card"),
-            dropdown_text_color=self.theme.c("text_primary"),
-            text_color=self.theme.c("text_primary"),
+            width=120,
         )
         export_menu.set("Export")
         export_menu.pack(side="left")
@@ -228,13 +210,13 @@ class ReportsView(BaseView):
             toolbar,
             text="",
             font=_font(),
-            text_color=self.theme.c("text_muted"),
+            text_color=self.theme.c("text_secondary"),
         )
         self._status_label.pack(side="left", padx=(16, 0))
 
         # Dashboard content
-        self._dashboard_frame = ctk.CTkFrame(scroll, fg_color="transparent")
-        self._dashboard_frame.pack(fill="x", padx=24, pady=(0, 16))
+        self._dashboard_frame = ctk.CTkFrame(scroll, fg_color="transparent", corner_radius=0)
+        self._dashboard_frame.pack(fill="x", padx=12, pady=(0, 12))
         self._dashboard_frame.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="kpi")
 
         kpi_specs = [
@@ -317,11 +299,12 @@ class ReportsView(BaseView):
         # Raw report (hidden by default)
         self._raw_box = ctk.CTkTextbox(
             scroll,
-            font=ctk.CTkFont(family="Consolas", size=11),
-            fg_color=self.theme.c("bg_card"),
+            font=self.theme.font(9, mono=True),
+            fg_color=self.theme.c("bg_input"),
             border_width=1,
-            border_color=self.theme.c("border"),
+            border_color=self.theme.c("border_entry"),
             text_color=self.theme.c("text_primary"),
+            corner_radius=0,
             height=480,
         )
 
@@ -343,16 +326,16 @@ class ReportsView(BaseView):
         if self._dashboard_frame:
             if show_raw:
                 self._dashboard_frame.pack_forget()
-                self._raw_box.pack(fill="x", padx=24, pady=(0, 16))
+                self._raw_box.pack(fill="x", padx=12, pady=(0, 12))
                 self._raw_box.delete("1.0", "end")
                 self._raw_box.insert("1.0", self.controller.raw_text())
             else:
                 self._raw_box.pack_forget()
-                self._dashboard_frame.pack(fill="x", padx=24, pady=(0, 16))
+                self._dashboard_frame.pack(fill="x", padx=12, pady=(0, 12))
 
     def _on_date_range_changed(self, value: str) -> None:
         if value == "Custom":
-            self._custom_date_row.pack(fill="x", padx=16, pady=(0, 14))
+            self._custom_date_row.pack(fill="x", pady=(8, 0))
         else:
             self._custom_date_row.pack_forget()
         # Do not auto-refresh here; user clicks Refresh or picks custom dates.

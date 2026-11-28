@@ -79,8 +79,15 @@ def build_pg_mysql_plan(
     batch_size: int,
     statement_timeout_ms: int,
 ) -> PgMysqlPlan:
+    source = precheck.source_label or "PostgreSQL"
+    objects = "public tables" if source == "PostgreSQL" else "tables"
     lines = [f"[{item.status}] {item.code}: {item.summary}" for item in precheck.checks]
-    lines.append("Engine: PostgreSQL to MySQL. Rows are inserted with parameterized statements, not PostgreSQL COPY.")
+    engine_note = (
+        "Engine: PostgreSQL to MySQL. Rows are inserted with parameterized statements, not PostgreSQL COPY."
+        if source == "PostgreSQL"
+        else f"Engine: {source} to MySQL. Rows are inserted with parameterized statements."
+    )
+    lines.append(engine_note)
     if not precheck.ready:
         lines.append("The migration is blocked. Nothing will be copied.")
         if precheck.stop_reason:
@@ -90,7 +97,7 @@ def build_pg_mysql_plan(
         if precheck.dest_will_create:
             lines.append(
                 f"Start will create MySQL database {precheck.target_database} on the target server, "
-                f"then copy public tables from {precheck.source_database}. "
+                f"then copy {objects} from {precheck.source_database}. "
                 "Users, roles, files, views, and routines are not copied."
             )
         lines.append("Tables: " + ", ".join(precheck.tables))
@@ -107,7 +114,15 @@ def build_pg_mysql_plan(
     if precheck.unsupported:
         lines.append("Not migrated: " + ", ".join(precheck.unsupported) + ".")
     lines.append("A completed table copy is not a backup and is not a tested MySQL restore.")
-    return PgMysqlPlan(precheck, scope, strategy, batch_size, statement_timeout_ms, "\n".join(lines))
+    return PgMysqlPlan(
+        precheck,
+        scope,
+        strategy,
+        batch_size,
+        statement_timeout_ms,
+        "\n".join(lines),
+        engine=precheck.engine or "postgresql_to_mysql",
+    )
 
 
 def start_pg_mysql_migration(
@@ -150,6 +165,8 @@ def start_pg_mysql_migration(
             cancel=token,
             migration_id=migration_id,
             on_progress=on_progress,
+            source_label=precheck.source_label or "PostgreSQL",
+            adapter=precheck.value_adapter,
         )
     finally:
         with _guard:

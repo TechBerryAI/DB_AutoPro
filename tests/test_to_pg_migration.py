@@ -6,7 +6,7 @@ import json
 import threading
 
 from backend.services.pg_migration.precheck import SCOPE_SCHEMA, SCOPE_SCHEMA_AND_DATA, STRATEGY_SKIP
-from backend.services.to_pg_migration.mapping import adapt_value, map_column, quote_pg
+from backend.services.to_pg_migration.mapping import adapt_value, format_copy_rows, map_column, quote_pg
 from backend.services.to_pg_migration.schema import TableSpec, ColumnSpec, create_table_sql, insert_sql, mongo_spec
 from backend.services.to_pg_migration.engine import run_to_pg_migration
 from backend.services.to_pg_migration.precheck import assess_to_pg
@@ -30,6 +30,58 @@ def test_mysql_and_mssql_types_map_into_postgresql():
     assert unknown is None and "cannot be mapped" in error
     assert quote_pg('ord"ers') == '"ord""ers"'
     assert json.loads(adapt_value({"a": 1}, "JSONB")) == {"a": 1}
+    # MySQL SET (e.g. tables_priv.Table_priv) must become TEXT, not a Python set.
+    assert adapt_value({"Select", "Insert"}, "TEXT") == "Insert,Select"
+    assert adapt_value(frozenset({"Update"}), "TEXT") == "Update"
+    set_type, lossy, error = map_column("mysql", "set")
+    assert set_type == "TEXT" and lossy and error is None
+    assert format_copy_rows([(1, None, "a\tb")]) == "1\t\\N\ta\\tb\n"
+
+
+def test_mysql_char_keeps_length_and_never_emits_bare_char():
+    """PostgreSQL CHAR without length is CHAR(1); employees.dept_no is CHAR(4)."""
+    from backend.services.to_pg_migration.schema import load_relational_table
+
+    char4, _note, error = map_column("mysql", "char", length=4)
+    assert char4 == "CHAR(4)" and error is None
+    from_type, _note, error = map_column("mysql", "char(4)")
+    assert from_type == "CHAR(4)" and error is None
+    bare, lossy, error = map_column("mysql", "char")
+    assert bare == "TEXT" and lossy and error is None
+    bare_varchar, lossy, error = map_column("mysql", "varchar")
+    assert bare_varchar == "TEXT" and lossy and error is None
+
+    def source_query(sql: str):
+        if "information_schema.columns" in sql.lower():
+            return [
+                {
+                    "COLUMN_NAME": "dept_no",
+                    "DATA_TYPE": "char",
+                    "COLUMN_TYPE": "char(4)",
+                    "CHARACTER_MAXIMUM_LENGTH": None,
+                    "IS_NULLABLE": "NO",
+                    "EXTRA": "",
+                },
+                {
+                    "column_name": "dept_name",
+                    "data_type": "varchar",
+                    "column_type": "varchar(40)",
+                    "character_maximum_length": 40,
+                    "is_nullable": "NO",
+                    "extra": "",
+                },
+            ]
+        if "key_column_usage" in sql.lower() or "PRIMARY" in sql:
+            return [{"COLUMN_NAME": "dept_no"}]
+        return []
+
+    spec = load_relational_table("mysql", source_query, "departments")
+    assert not spec.blocked
+    by_name = {column.name: column.pg_type for column in spec.columns}
+    assert by_name["dept_no"] == "CHAR(4)"
+    assert by_name["dept_name"] == "VARCHAR(40)"
+    assert 'CREATE TABLE "departments"' in create_table_sql(spec)
+    assert '"dept_no" CHAR(4)' in create_table_sql(spec)
 
 
 def test_mongo_collection_becomes_id_and_jsonb():
@@ -51,6 +103,9 @@ class _Target:
         self.statements.append(sql)
 
     def executemany(self, sql, rows):
+        self.batches.append(list(rows))
+
+    def copy_rows(self, table, columns, rows):
         self.batches.append(list(rows))
 
     def query(self, sql, params=None):

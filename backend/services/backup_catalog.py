@@ -14,6 +14,7 @@ from backend.models.schemas import (
     MySQLBackupScope,
     MySQLDumpFormat,
     PgBackupScope,
+    PgDataExportMethod,
     PgDumpFormat,
 )
 
@@ -35,25 +36,49 @@ def method_label(method: BackupMethod) -> str:
 
 
 def resolve_pg_dump_format(request: BackupRequest) -> PgDumpFormat:
-    """Resolve pg_dump output format from request (including legacy extension values)."""
-    if isinstance(request.pg_dump_format, PgDumpFormat):
-        return request.pg_dump_format
-    if request.pg_dump_format:
-        try:
-            return PgDumpFormat(str(request.pg_dump_format).strip().lower())
-        except ValueError:
-            pass
+    """Resolve pg_dump output format from request (including legacy extension values).
 
-    raw = (request.pg_file_extension or "").strip().lower().lstrip(".")
-    if raw in ("sql", "plain"):
+    Default is Plain SQL so ``.sql`` backups are always human-readable text, not
+    the compressed custom archive (``.dump`` / PGDMP).
+
+    Backups kept on the Linux server (``use_remote_exec``) always use Plain SQL so
+    ``cat``/editors show CREATE/COPY text like a normal ``pg_dumpall`` file.
+    """
+    # Server-side files must remain readable text (user expectation for remote path).
+    if getattr(request, "use_remote_exec", False) and request.method in (
+        BackupMethod.PG_DUMP,
+        BackupMethod.PG_DUMPALL,
+    ):
         return PgDumpFormat.PLAIN
-    if raw in ("tar",):
-        return PgDumpFormat.TAR
-    if raw in ("directory", "dir"):
-        return PgDumpFormat.DIRECTORY
-    if raw in ("dump", "custom", "backup"):
-        return PgDumpFormat.CUSTOM
-    return PgDumpFormat.CUSTOM
+
+    if isinstance(request.pg_dump_format, PgDumpFormat):
+        fmt = request.pg_dump_format
+    elif request.pg_dump_format:
+        try:
+            fmt = PgDumpFormat(str(request.pg_dump_format).strip().lower())
+        except ValueError:
+            fmt = None
+    else:
+        fmt = None
+
+    if fmt is None:
+        raw = (request.pg_file_extension or "").strip().lower().lstrip(".")
+        if raw in ("sql", "plain"):
+            fmt = PgDumpFormat.PLAIN
+        elif raw in ("tar",):
+            fmt = PgDumpFormat.TAR
+        elif raw in ("directory", "dir"):
+            fmt = PgDumpFormat.DIRECTORY
+        elif raw in ("dump", "custom", "backup"):
+            fmt = PgDumpFormat.CUSTOM
+        else:
+            fmt = PgDumpFormat.PLAIN
+
+    # Never write a custom/tar/directory archive under a .sql name.
+    out = str(getattr(request, "output_path", "") or "").strip().lower()
+    if out.endswith(".sql") and fmt != PgDumpFormat.PLAIN:
+        return PgDumpFormat.PLAIN
+    return fmt
 
 
 def resolve_pg_file_extension(request: BackupRequest) -> str:
@@ -94,6 +119,33 @@ def build_pg_dump_format_args(request: BackupRequest) -> list[str]:
     return ["--format=custom", "--compress=6"]
 
 
+def resolve_pg_data_export_method(request: BackupRequest) -> PgDataExportMethod:
+    """Resolve Plain SQL data style. Non-plain formats ignore this (always archive)."""
+    if isinstance(request.pg_data_export_method, PgDataExportMethod):
+        return request.pg_data_export_method
+    if request.pg_data_export_method:
+        try:
+            return PgDataExportMethod(str(request.pg_data_export_method).strip().lower())
+        except ValueError:
+            pass
+    return PgDataExportMethod.COPY
+
+
+def build_pg_dump_data_args(request: BackupRequest) -> list[str]:
+    """Return Plain SQL data-emission flags (COPY default vs INSERT statements).
+
+    COPY mode: no extra flags (pg_dump writes COPY ... FROM stdin).
+    INSERT mode: --inserts --rows-per-insert=100.
+    """
+    if request.db_type != DatabaseType.POSTGRESQL or request.method != BackupMethod.PG_DUMP:
+        return []
+    if resolve_pg_dump_format(request) != PgDumpFormat.PLAIN:
+        return []
+    if resolve_pg_data_export_method(request) == PgDataExportMethod.INSERT:
+        return ["--inserts", "--rows-per-insert=100"]
+    return []
+
+
 def build_pg_dump_common_args(request: BackupRequest) -> list[str]:
     """Flags applied to every pg_dump run (preview and execution).
 
@@ -106,12 +158,37 @@ def build_pg_dump_common_args(request: BackupRequest) -> list[str]:
 
 
 def build_pg_dump_extra_args(request: BackupRequest) -> list[str]:
-    """Combined verbose + scope + format args for pg_dump."""
+    """Combined verbose + scope + format + data-export args for pg_dump."""
     return (
         build_pg_dump_common_args(request)
         + build_pg_dump_scope_args(request)
         + build_pg_dump_format_args(request)
+        + build_pg_dump_data_args(request)
     )
+
+
+def resolve_pg_dump_database(request: BackupRequest, conn_database: str | None = None) -> str:
+    """Database name for ``pg_dump -d``. Prefers the UI selection; never invents a name."""
+    selected = (request.database or "").strip()
+    if selected:
+        return selected
+    fallback = (conn_database or "").strip()
+    if fallback:
+        return fallback
+    raise ValueError("Select a PostgreSQL database to back up.")
+
+
+def pg_dump_output_basename(request: BackupRequest, *, database: str, timestamp: str = "<timestamp>") -> str:
+    """Filename written by remote/local logical full backups (matches BackupService)."""
+    if request.method == BackupMethod.PG_DUMPALL:
+        # Cluster-level Plain SQL (pg_dumpall) — readable with cat; timestamp avoids overwrite.
+        return f"all_db_backup_{timestamp}.sql"
+    fmt = resolve_pg_dump_format(request)
+    db_name = (database or "db").strip() or "db"
+    if fmt == PgDumpFormat.DIRECTORY:
+        return f"{request.db_type.value}_{db_name}_full_{timestamp}"
+    ext = resolve_pg_file_extension(request) or ("sql" if fmt == PgDumpFormat.PLAIN else "dump")
+    return f"{request.db_type.value}_{db_name}_full_{timestamp}.{ext}"
 
 
 def resolve_pg_backup_scope(request: BackupRequest) -> PgBackupScope:
@@ -254,7 +331,9 @@ _MODE_LABELS: dict[BackupMode, str] = {
 }
 
 
-def mode_label(mode: BackupMode) -> str:
+def mode_label(mode: BackupMode, db_type: DatabaseType | None = None) -> str:
+    if db_type == DatabaseType.MSSQL and mode == BackupMode.INCREMENTAL:
+        return "Transaction Log Backup"
     return _MODE_LABELS.get(mode, mode.value.replace("_", " ").title())
 
 
@@ -266,6 +345,11 @@ def mode_description(
     if mode == BackupMode.FULL:
         return "Full — Complete backup of the selected database or cluster"
     if mode == BackupMode.INCREMENTAL:
+        if db_type == DatabaseType.MSSQL:
+            return (
+                "Transaction log — Backs up the log since the last log backup "
+                "(needs FULL recovery and a prior full backup)"
+            )
         if db_type == DatabaseType.POSTGRESQL:
             return (
                 "Incremental — Backs up only changes since the last backup "
@@ -398,26 +482,41 @@ def describe_backup_command(request: BackupRequest) -> str:
                 if request.backup_source == BackupSourceType.OTHER_SERVER:
                     ext_host = (request.external_ssh_host or "remote_host").strip()
                     ext_user = (request.external_ssh_username or "linux_user").strip()
-                    ext_port = request.external_ssh_port or 22
                     ssh_user = ext_user
                     ssh_host = ext_host
-                    ssh_note = f"ssh {ext_user}@{ext_host}:{ext_port}"
                 else:
                     ssh_user = opts.get("linux_username", "linux_user")
                     ssh_host = opts.get("ssh_host") or host
-                    ssh_note = f"ssh {ssh_user}@{ssh_host}"
                 if request.method == BackupMethod.PG_DUMPALL:
-                    remote_cmd = f"pg_dumpall -f {remote_root}/<output.sql>"
+                    out_name = pg_dump_output_basename(request, database="cluster")
+                    out_path = f"{remote_root.rstrip('/')}/{out_name}"
+                    # Prefer peer-auth style (matches remote execution as OS user postgres).
+                    if str(ssh_user).strip() in {"root", "postgres"}:
+                        remote_cmd = f"sudo -u postgres pg_dumpall -f {out_path}"
+                    else:
+                        remote_cmd = (
+                            f"pg_dumpall -h {pg_host} -p {pg_port} -U {user} "
+                            f"-f {out_path}"
+                        )
                 else:
-                    db = request.database or conn.database
+                    db = resolve_pg_dump_database(request, conn.database)
+                    out_name = pg_dump_output_basename(request, database=db)
                     extra_args = build_pg_dump_extra_args(request)
+                    args = " ".join(extra_args)
                     remote_cmd = (
-                        f"pg_dump -h {pg_host} -p {pg_port} -U {user} -d {db} "
-                        f"{' '.join(extra_args)} -f {remote_root}/{out_token}"
+                        f"pg_dump -h {pg_host} -p {pg_port} -U {user} -d {db}"
+                        f"{(' ' + args) if args else ''} "
+                        f"-f {remote_root.rstrip('/')}/{out_name}"
                     )
                 return (
-                    f"ssh {ssh_user}@{ssh_host} → {remote_cmd}\n"
+                    f'ssh {ssh_user}@{ssh_host} "{remote_cmd}"\n'
                     f"# Backup stays on Linux server under {remote_root}"
+                    + (
+                        "\n# Entire PostgreSQL Cluster: pg_dumpall Plain SQL "
+                        "(roles, databases, \\connect, CREATE TABLE, COPY)."
+                        if request.method == BackupMethod.PG_DUMPALL
+                        else ""
+                    )
                 )
             # Custom/tar/directory need a seekable file; only Plain SQL / dumpall can use stdout.
             stream_stdout = (
@@ -425,7 +524,8 @@ def describe_backup_command(request: BackupRequest) -> str:
                 or resolve_pg_dump_format(request) == PgDumpFormat.PLAIN
             )
             if request.method == BackupMethod.PG_DUMPALL:
-                out_flag = "-f -" if stream_stdout else "-f /tmp/<output.sql>"
+                out_name = pg_dump_output_basename(request, database="cluster")
+                out_flag = "-f -" if stream_stdout else f"-f /tmp/{out_name}"
                 if ssh_user in ("root", "postgres"):
                     remote_cmd = f"sudo -u postgres pg_dumpall {out_flag}"
                 else:
@@ -433,18 +533,20 @@ def describe_backup_command(request: BackupRequest) -> str:
                         f"pg_dumpall -h {pg_host} -p {pg_port} -U {user} {out_flag}"
                     )
             else:
-                db = request.database or conn.database
+                db = resolve_pg_dump_database(request, conn.database)
+                out_name = pg_dump_output_basename(request, database=db)
                 extra_args = build_pg_dump_extra_args(request)
-                out_flag = f"-f -" if stream_stdout else f"-f /tmp/{out_token}"
+                args = " ".join(extra_args)
+                out_flag = "-f -" if stream_stdout else f"-f /tmp/{out_name}"
                 if ssh_user in ("root", "postgres"):
                     remote_cmd = (
                         f"sudo -u postgres pg_dump -d {db} "
-                        f"{out_flag} {' '.join(extra_args)}"
+                        f"{out_flag}{(' ' + args) if args else ''}"
                     )
                 else:
                     remote_cmd = (
-                        f"pg_dump -h {pg_host} -p {pg_port} -U {user} -d {db} "
-                        f"{out_flag} {' '.join(extra_args)}"
+                        f"pg_dump -h {pg_host} -p {pg_port} -U {user} -d {db}"
+                        f"{(' ' + args) if args else ''} {out_flag}"
                     )
             if stream_stdout:
                 note = (
@@ -457,16 +559,17 @@ def describe_backup_command(request: BackupRequest) -> str:
                     f"# Writes to /tmp on the Linux server, then downloads to {local_hint} "
                     "(custom/tar/directory cannot stream to stdout)"
                 )
-            return f"ssh {ssh_user}@{ssh_host} → {remote_cmd}\n{note}"
+            return f'ssh {ssh_user}@{ssh_host} "{remote_cmd}"\n{note}'
         if request.method == BackupMethod.PG_DUMPALL:
-            return f"pg_dumpall -h {host} -p {port} -U {user} -f <output.sql>{tunnel}"
-        db = request.database or conn.database
-        ext = resolve_pg_file_extension(request)
+            out_name = pg_dump_output_basename(request, database="cluster")
+            return f"pg_dumpall -h {host} -p {port} -U {user} -f {out_name}{tunnel}"
+        db = resolve_pg_dump_database(request, conn.database)
+        out_name = pg_dump_output_basename(request, database=db)
         extra_args = build_pg_dump_extra_args(request)
-        out_token = f"<output.{ext}>" if ext else "<output_dir>"
+        args = " ".join(extra_args)
         return (
-            f"pg_dump -h {host} -p {port} -U {user} -d {db} "
-            f"-f {out_token} {' '.join(extra_args)}{tunnel}"
+            f"pg_dump -h {host} -p {port} -U {user} -d {db}"
+            f"{(' ' + args) if args else ''} -f {out_name}{tunnel}"
         )
 
     if request.db_type == DatabaseType.MYSQL:
@@ -549,12 +652,22 @@ def describe_backup_command(request: BackupRequest) -> str:
         )
 
     if request.db_type == DatabaseType.MSSQL:
-        db = request.database or conn.database
-        if request.backup_mode == BackupMode.DIFFERENTIAL:
-            return f"BACKUP DATABASE [{db}] TO DISK = N'<output.bak>' WITH DIFFERENTIAL, INIT"
-        if request.backup_mode == BackupMode.INCREMENTAL:
-            return f"BACKUP LOG [{db}] TO DISK = N'<output.trn>'"
-        return f"BACKUP DATABASE [{db}] TO DISK = N'<output.bak>' WITH FORMAT, INIT"
+        from backend.services.mssql_native import MssqlBackupOptions, preview_backup
+
+        raw = (request.output_path or request.local_output_dir or "").strip()
+        is_file = raw.lower().endswith((".bak", ".trn", ".bkp"))
+        return preview_backup(
+            MssqlBackupOptions(
+                database=request.database or conn.database or "",
+                mode=request.backup_mode,
+                path=raw if is_file else "",
+                folder="" if is_file else raw,
+                compression=request.mssql_compression,
+                checksum=request.mssql_checksum,
+                copy_only=request.mssql_copy_only,
+                verify=request.mssql_verify,
+            )
+        )
 
     if request.db_type == DatabaseType.ORACLE:
         if request.backup_mode == BackupMode.INCREMENTAL:

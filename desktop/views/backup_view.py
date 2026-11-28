@@ -12,6 +12,7 @@ import customtkinter as ctk
 from backend.models.schemas import (
     BackupCategory,
     BackupMethod,
+    BackupMode,
     BackupRequest,
     BackupSourceType,
     DatabaseType,
@@ -37,11 +38,20 @@ from desktop.db_catalog import (
     fetch_server_databases,
 )
 from backend.services.monitoring_service import MonitoringService
-from desktop.design_system import primary_button, secondary_button
+from desktop.design_system import card, primary_button, secondary_button
 from desktop.ops_widgets import empty_state
 from desktop.remote_directory_browser import RemoteDirectoryBrowser
-from desktop.theme import ThemeManager
+from desktop.theme import ThemeManager, themed_scrollable_frame
 from desktop.views.base_view import BaseView
+from desktop.win_widgets import (
+    win_button,
+    win_check,
+    win_combo,
+    win_default_button,
+    win_entry,
+    win_page_header,
+    win_progress,
+)
 
 PG_SCOPE_LABELS: list[tuple[str, PgBackupScope]] = [
     ("Entire Database", PgBackupScope.ENTIRE_DATABASE),
@@ -74,12 +84,27 @@ MYSQL_FORMAT_LABELS: list[tuple[str, MySQLDumpFormat]] = [
 ]
 MYSQL_FORMAT_LABEL_TO_VALUE = {label: value for label, value in MYSQL_FORMAT_LABELS}
 
+MSSQL_KIND_LABELS: dict[str, str] = {
+    "Full": "Full — the whole database. Needed before any differential or log backup.",
+    "Differential": "Differential — only what changed since the last full backup.",
+    "Transaction log": "Transaction log — the log since the last log backup (FULL recovery model only).",
+}
+MSSQL_KIND_MODES = {
+    "Full": "full",
+    "Differential": "differential",
+    "Transaction log": "incremental",
+}
+
 ALL_DATABASES_LABEL = "All databases"
+# PostgreSQL cluster-level backup (pg_dumpall Plain SQL). Kept distinct from MongoDB.
+PG_CLUSTER_LABEL = "Entire PostgreSQL Cluster"
 SELECT_DATABASE_LABEL = "Select a database"
+_PG_CLUSTER_LABELS = frozenset({PG_CLUSTER_LABEL, ALL_DATABASES_LABEL})
 _IGNORED_DATABASE_VALUES = {
     "",
     "CTkComboBox",
     ALL_DATABASES_LABEL,
+    PG_CLUSTER_LABEL,
     SELECT_DATABASE_LABEL,
     "Loading databases...",
 }
@@ -94,9 +119,11 @@ class BackupView(BaseView):
         super().__init__(master, theme, log_callback, **kwargs)
         self.service = BackupService()
         self._category = BackupCategory.LOGICAL
+        self._mssql_info: dict = {}
         # Path starts empty — user must type or browse (File / Folder). No project default.
         self._local_output_dir = ""
-        self._remote_output_dir = "/mnt/backup"
+        # Empty until the user selects/types a Server path (or a saved preference loads).
+        self._remote_output_dir = ""
         self._other_ssh_connected = False
         self._other_connected_host = ""
         self._cached_other_ssh: dict | None = None
@@ -118,13 +145,8 @@ class BackupView(BaseView):
 
     def _init_remote_defaults(self) -> None:
         default_dump = "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump"
-        self._remote_output_dir = "/mnt/backup"
         if not self.remote_binary.get().strip():
             self.remote_binary.insert(0, default_dump)
-        if not self.remote_dir_entry.get().strip():
-            self.remote_dir_entry.insert(0, self._remote_output_dir)
-        if hasattr(self, "other_dir_entry") and not self.other_dir_entry.get().strip():
-            self.other_dir_entry.insert(0, self._remote_output_dir)
 
         saved = self._find_saved_server()
         if saved:
@@ -132,9 +154,17 @@ class BackupView(BaseView):
                 self.backup_folder_entry.delete(0, "end")
                 self.backup_folder_entry.insert(0, saved.backup_folder_name)
             if saved.remote_backup_dir:
-                self._remote_output_dir = saved.remote_backup_dir
-                self.remote_dir_entry.delete(0, "end")
-                self.remote_dir_entry.insert(0, saved.remote_backup_dir)
+                try:
+                    preferred = self._sanitize_remote_backup_dir(saved.remote_backup_dir)
+                except ValueError:
+                    preferred = ""
+                if preferred:
+                    self._remote_output_dir = preferred
+                    self.remote_dir_entry.delete(0, "end")
+                    self.remote_dir_entry.insert(0, preferred)
+                    if hasattr(self, "other_dir_entry"):
+                        self.other_dir_entry.delete(0, "end")
+                        self.other_dir_entry.insert(0, preferred)
             if saved.mongodump_path:
                 self.remote_binary.delete(0, "end")
                 self.remote_binary.insert(0, saved.mongodump_path)
@@ -147,10 +177,13 @@ class BackupView(BaseView):
                 )
                 self.collection_combo.set(saved.backup_collection)
 
+        browse_start = (
+            self.remote_dir_entry.get().strip()
+            or self._remote_output_dir
+            or "/mnt/backup"
+        )
         if self._ssh_available() and self._remote_browser:
-            self._remote_browser.set_initial_path(
-                self.remote_dir_entry.get().strip() or self._remote_output_dir
-            )
+            self._remote_browser.set_initial_path(browse_start)
 
         self._sync_source_fields()
         self._update_ssh_status_label()
@@ -254,12 +287,40 @@ class BackupView(BaseView):
     def _is_mongodb_session(self) -> bool:
         return self._active_db_type() == DatabaseType.MONGODB
 
+    def _is_postgresql_session(self) -> bool:
+        return self._active_db_type() == DatabaseType.POSTGRESQL
+
+    def _pg_logical_all_databases_enabled(self) -> bool:
+        """True when PostgreSQL logical backups may target the whole cluster via pg_dumpall."""
+        return (
+            self._is_postgresql_session()
+            and self._category == BackupCategory.LOGICAL
+        )
+
+    def _wants_all_postgresql_databases(self) -> bool:
+        if not hasattr(self, "database"):
+            return False
+        return (
+            self._pg_logical_all_databases_enabled()
+            and self.database.get().strip() in _PG_CLUSTER_LABELS
+        )
+
+    def _pg_cluster_option_label(self) -> str:
+        """Dropdown label for PostgreSQL cluster-wide pg_dumpall backups."""
+        return PG_CLUSTER_LABEL
+
     def _database_hint_text(self) -> str:
         db_type = self._active_db_type()
         if db_type == DatabaseType.MONGODB:
             return "mongodump: choose All databases for a full server backup, or one database name."
         if db_type == DatabaseType.POSTGRESQL:
-            return "pg_dump backs up the selected PostgreSQL database."
+            if self._category == BackupCategory.LOGICAL:
+                return (
+                    "Single Database uses pg_dump. "
+                    f"Choose {PG_CLUSTER_LABEL} for pg_dumpall Plain SQL "
+                    "(roles, all databases, \\connect, CREATE TABLE, COPY)."
+                )
+            return "Physical PostgreSQL backups copy the whole data directory (pg_basebackup)."
         if db_type == DatabaseType.MYSQL:
             return "mysqldump backs up the selected MySQL database."
         if db_type == DatabaseType.MSSQL:
@@ -293,6 +354,7 @@ class BackupView(BaseView):
         self.database_hint.configure(text=self._database_hint_text())
         self._mongodb_collections = []
         self._mongo_size_bytes = 0
+        self._mssql_info = {}
         self._refresh_methods()
         self._populate_database_dropdown()
 
@@ -313,6 +375,10 @@ class BackupView(BaseView):
 
         host = str(pick(c.host if c else "", saved.host if saved else "", ""))
         endpoint = c.endpoint_host if c else host
+        ui_remote_dir = ""
+        if hasattr(self, "remote_dir_entry"):
+            ui_remote_dir = self.remote_dir_entry.get().strip()
+        conn_remote_dir = getattr(c, "remote_backup_dir", "") if c else ""
         return {
             "ssh_enabled": True,
             "ssh_host": str(pick(c.ssh_host if c else None, saved.ssh_host if saved else None, endpoint)),
@@ -322,9 +388,9 @@ class BackupView(BaseView):
             "linux_password": str(pick(c.linux_password if c else None, saved.linux_password if saved else None, "")),
             "remote_backup_dir": str(
                 pick(
-                    getattr(c, "remote_backup_dir", "") if c else "",
+                    ui_remote_dir or conn_remote_dir,
                     saved.remote_backup_dir if saved else "",
-                    "/mnt/backup",
+                    self._remote_output_dir or "/mnt/backup",
                 )
             ),
             "mongodump_path": str(
@@ -348,7 +414,7 @@ class BackupView(BaseView):
         self._other_ssh_password_visible = not self._other_ssh_password_visible
         self.other_ssh_password.configure(show="" if self._other_ssh_password_visible else "*")
         self.other_ssh_password_toggle.configure(
-            text="🙈" if self._other_ssh_password_visible else "👁"
+            text="Hide" if self._other_ssh_password_visible else "Show"
         )
 
     def _other_ssh_ready(self) -> bool:
@@ -372,7 +438,11 @@ class BackupView(BaseView):
             "ssh_port": port,
             "username": self.other_ssh_user.get().strip(),
             "password": self.other_ssh_password.get().strip(),
-            "remote_backup_dir": self.other_dir_entry.get().strip() or "/mnt/backup",
+            "remote_backup_dir": (
+                self.other_dir_entry.get().strip()
+                or self._remote_output_dir
+                or "/mnt/backup"
+            ),
             "mongodump_path": self.remote_binary.get().strip()
             or "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump",
         }
@@ -592,18 +662,29 @@ class BackupView(BaseView):
             maybe_offer_host_key_trust(self, host_key_error)
 
     def _on_other_path_selected(self, path: str) -> None:
+        try:
+            safe = self._sanitize_remote_backup_dir(path)
+        except ValueError as exc:
+            self.status_label.configure(text=str(exc), text_color=self.theme.c("error"))
+            return
+        if not safe:
+            return
         self.other_dir_entry.delete(0, "end")
-        self.other_dir_entry.insert(0, path)
-        self._remote_output_dir = path
+        self.other_dir_entry.insert(0, safe)
+        self._remote_output_dir = safe
         if self._cached_other_ssh:
-            self._cached_other_ssh["remote_backup_dir"] = path
+            self._cached_other_ssh["remote_backup_dir"] = safe
         self._update_command_preview()
 
     def _on_other_dir_typed(self, _event=None) -> None:
         path = self.other_dir_entry.get().strip()
         if path:
+            try:
+                path = self._sanitize_remote_backup_dir(path)
+            except ValueError:
+                path = self._remote_backup_folder(path)
             self._remote_output_dir = path
-            if self._cached_other_ssh:
+            if self._cached_other_ssh and path:
                 self._cached_other_ssh["remote_backup_dir"] = path
         self._update_command_preview()
 
@@ -763,8 +844,55 @@ class BackupView(BaseView):
             text_color=self.theme.c("text_muted"),
         )
 
+    @staticmethod
+    def _remote_backup_folder(path: str) -> str:
+        """Return a folder path for backups (parent if a backup file was selected)."""
+        from pathlib import PurePosixPath
+
+        cleaned = (path or "").strip().replace("\\", "/").rstrip("/")
+        if not cleaned:
+            return ""
+        lower = cleaned.lower()
+        file_suffixes = (
+            ".sql",
+            ".sql.gz",
+            ".dump",
+            ".backup",
+            ".tar",
+            ".tar.gz",
+            ".bak",
+            ".dmp",
+            ".bson",
+            ".archive",
+            ".archive.gz",
+            ".gz",
+        )
+        if any(lower.endswith(suffix) for suffix in file_suffixes):
+            parent = str(PurePosixPath(cleaned).parent).rstrip("/")
+            return parent if parent and parent != "." else "/"
+        return cleaned
+
+    def _sanitize_remote_backup_dir(self, path: str, *, require_safe: bool = True) -> str:
+        """Normalize a user-selected Server path folder.
+
+        Does not silently rewrite the choice to ``/mnt/backup``. Unsafe system
+        folders raise ValueError so the user can pick another path.
+        """
+        from backend.services.ssh_client import is_unsafe_remote_backup_path
+
+        cleaned = self._remote_backup_folder(path)
+        if not cleaned:
+            return ""
+        if require_safe and is_unsafe_remote_backup_path(cleaned):
+            raise ValueError(
+                f"'{cleaned}' is a system directory and cannot be used for backups. "
+                "Choose another Server path folder (for example /mnt/backup or a folder "
+                "under /home)."
+            )
+        return cleaned
+
     def _ensure_remote_path_default(self) -> None:
-        """Fill Server path when a Linux destination is selected and the field is empty."""
+        """Fill Server path when empty using the last chosen / saved folder."""
         if self._is_other_server_backup():
             entry = self.other_dir_entry
         elif hasattr(self, "remote_dir_entry"):
@@ -773,265 +901,386 @@ class BackupView(BaseView):
             return
         current = entry.get().strip()
         if current:
+            try:
+                safe = self._sanitize_remote_backup_dir(current)
+            except ValueError:
+                return
+            if safe and safe != current:
+                entry.delete(0, "end")
+                entry.insert(0, safe)
+                self._remote_output_dir = safe
             return
-        default = (self._remote_output_dir or "/mnt/backup").strip() or "/mnt/backup"
+        default = (self._remote_output_dir or "").strip()
+        if not default:
+            return
+        try:
+            default = self._sanitize_remote_backup_dir(default)
+        except ValueError:
+            return
+        if not default:
+            return
         entry.delete(0, "end")
         entry.insert(0, default)
         self._remote_output_dir = default
 
-    def _on_remote_path_selected(self, path: str) -> None:
-        self.remote_dir_entry.delete(0, "end")
-        self.remote_dir_entry.insert(0, path)
-        self._remote_output_dir = path
+    def _on_remote_dir_typed(self, _event=None) -> None:
+        path = self.remote_dir_entry.get().strip()
+        if path:
+            try:
+                path = self._sanitize_remote_backup_dir(path)
+            except ValueError:
+                path = self._remote_backup_folder(path)
+            self._remote_output_dir = path
         self._update_command_preview()
 
+    def _on_remote_path_selected(self, path: str) -> None:
+        try:
+            safe = self._sanitize_remote_backup_dir(path)
+        except ValueError as exc:
+            self.status_label.configure(text=str(exc), text_color=self.theme.c("error"))
+            return
+        if not safe:
+            return
+        self.remote_dir_entry.delete(0, "end")
+        self.remote_dir_entry.insert(0, safe)
+        self._remote_output_dir = safe
+        self._save_backup_prefs()
+        self._update_command_preview()
+
+    def _win_label(self, parent, text: str, **grid) -> ctk.CTkLabel:
+        label = ctk.CTkLabel(
+            parent,
+            text=text if text.endswith(":") else f"{text}:",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            width=140,
+            anchor="e",
+        )
+        if grid:
+            label.grid(**grid)
+        return label
+
+    def _win_hint(self, parent, text: str, *, wraplength: int = 560) -> ctk.CTkLabel:
+        return ctk.CTkLabel(
+            parent,
+            text=text,
+            font=self.theme.font(8),
+            text_color=self.theme.c("text_secondary"),
+            justify="left",
+            anchor="w",
+            wraplength=wraplength,
+        )
+
+    def _win_seg(self, parent, values: list[str], command) -> ctk.CTkSegmentedButton:
+        seg = ctk.CTkSegmentedButton(
+            parent,
+            values=values,
+            command=command,
+            corner_radius=0,
+            border_width=1,
+            fg_color=self.theme.c("btn_fill"),
+            selected_color=self.theme.c("primary"),
+            selected_hover_color=self.theme.c("primary_hover"),
+            unselected_color=self.theme.c("btn_fill"),
+            unselected_hover_color=self.theme.c("btn_hover_fill"),
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9),
+            height=23,
+        )
+        return seg
+
+    def _transparent(self, parent) -> ctk.CTkFrame:
+        return ctk.CTkFrame(parent, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+
     def _build_ui(self) -> None:
+        # Windows 10 Backup page — style only; backup workflow unchanged.
+        self.configure(fg_color=self.theme.c("bg_dialog"))
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        from desktop.theme import themed_scrollable_frame
-
-        scroll = themed_scrollable_frame(self, self.theme)
-        scroll.grid(row=0, column=0, sticky="nsew", padx=24, pady=(16, 12))
+        scroll = themed_scrollable_frame(self, self.theme, fg_color=self.theme.c("bg_dialog"))
+        scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         scroll.grid_columnconfigure(0, weight=1)
 
         context = self.create_connection_context(scroll)
         if context:
             context.pack(fill="x", pady=(0, 8))
 
-        from desktop.ops_widgets import page_header
-
-        page_header(
+        win_page_header(
             scroll,
             self.theme,
             "Backup",
             subtitle="Create and manage database backups for the active connection.",
-            pady=(0, 12),
-        )
+        ).pack(anchor="w", fill="x", pady=(0, 8))
 
-        form = self.card_frame(scroll)
-        form.pack(fill="x", pady=(0, 12))
+        form_shell, form = card(scroll, self.theme, title="Backup settings")
+        form_shell.pack(fill="x", pady=(0, 8))
         form.grid_columnconfigure(1, weight=1)
 
         active_type = self.get_active_db_type()
-        ctk.CTkLabel(form, text="Database Type:").grid(row=0, column=0, padx=16, pady=10, sticky="w")
-        self.db_type = ctk.CTkComboBox(form, values=self.DB_TYPES)
+        self._win_label(form, "Database Type", row=0, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.db_type = win_combo(form, self.theme, values=self.DB_TYPES, width=280)
         self.db_type.set(active_type.value)
-        self.db_type.grid(row=0, column=1, padx=16, pady=10, sticky="ew")
+        self.db_type.grid(row=0, column=1, pady=4, sticky="ew")
         if self.connection:
             self.db_type.configure(state="disabled")
 
-        ctk.CTkLabel(form, text="Connection:").grid(row=1, column=0, padx=16, pady=10, sticky="w")
+        self._win_label(form, "Connection", row=1, column=0, padx=(0, 8), pady=4, sticky="e")
         conn_label = self.connection.name if self.connection else "default"
-        self.connection_value = ctk.CTkLabel(form, text=conn_label)
-        self.connection_value.grid(row=1, column=1, padx=16, pady=10, sticky="w")
+        self.connection_value = ctk.CTkLabel(
+            form,
+            text=conn_label,
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            anchor="w",
+        )
+        self.connection_value.grid(row=1, column=1, pady=4, sticky="w")
 
-        self.database_label = ctk.CTkLabel(form, text="Database:")
-        self.database_label.grid(row=2, column=0, padx=16, pady=10, sticky="nw")
-        db_col = ctk.CTkFrame(form, fg_color="transparent")
-        db_col.grid(row=2, column=1, padx=16, pady=10, sticky="ew")
+        self.database_label = self._win_label(
+            form, "Database", row=2, column=0, padx=(0, 8), pady=4, sticky="ne"
+        )
+        db_col = self._transparent(form)
+        db_col.grid(row=2, column=1, pady=4, sticky="ew")
         db_col.grid_columnconfigure(0, weight=1)
 
         initial_db = self._initial_database_value()
-        self.database = ctk.CTkComboBox(
+        self.database = win_combo(
             db_col,
+            self.theme,
             values=[initial_db],
             command=self._on_database_changed,
+            width=280,
         )
         self.database.set(initial_db)
         self.database.pack(fill="x")
 
-        self.database_hint = ctk.CTkLabel(
-            db_col,
-            text=self._database_hint_text(),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=520,
-        )
-        self.database_hint.pack(anchor="w", pady=(6, 0))
+        self.database_hint = self._win_hint(db_col, self._database_hint_text(), wraplength=520)
+        self.database_hint.pack(anchor="w", pady=(4, 0))
 
         self._populate_database_dropdown()
 
-        ctk.CTkLabel(form, text="Backup Type:").grid(row=3, column=0, padx=16, pady=10, sticky="nw")
-        type_frame = ctk.CTkFrame(form, fg_color="transparent")
-        type_frame.grid(row=3, column=1, padx=16, pady=10, sticky="ew")
+        self._win_label(form, "Backup Type", row=3, column=0, padx=(0, 8), pady=4, sticky="ne")
+        type_frame = self._transparent(form)
+        type_frame.grid(row=3, column=1, pady=4, sticky="ew")
         type_frame.grid_columnconfigure(0, weight=1)
 
-        self.category_seg = ctk.CTkSegmentedButton(
-            type_frame,
-            values=["Logical", "Physical"],
-            command=self._on_category_changed,
+        self.category_seg = self._win_seg(
+            type_frame, ["Logical", "Physical"], self._on_category_changed
         )
         self.category_seg.set("Logical")
         self.category_seg.grid(row=0, column=0, sticky="w")
 
-        self.category_hint = ctk.CTkLabel(
-            type_frame,
-            text=category_description(BackupCategory.LOGICAL),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-        )
-        self.category_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.category_hint = self._win_hint(type_frame, category_description(BackupCategory.LOGICAL))
+        self.category_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        self.scope_label = ctk.CTkLabel(form, text="Backup Scope:")
-        self.scope_label.grid(row=4, column=0, padx=16, pady=10, sticky="nw")
-        self.scope_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.scope_frame.grid(row=4, column=1, padx=16, pady=10, sticky="ew")
+        self.scope_label = self._win_label(
+            form, "Backup Scope", row=4, column=0, padx=(0, 8), pady=4, sticky="ne"
+        )
+        self.scope_frame = self._transparent(form)
+        self.scope_frame.grid(row=4, column=1, pady=4, sticky="ew")
         self.scope_frame.grid_columnconfigure(0, weight=1)
 
-        self.scope_combo = ctk.CTkComboBox(
+        self.scope_combo = win_combo(
             self.scope_frame,
+            self.theme,
             values=[label for label, _ in PG_SCOPE_LABELS],
             command=self._on_scope_changed,
+            width=280,
         )
         self.scope_combo.set("Entire Database")
         self.scope_combo.grid(row=0, column=0, sticky="ew")
 
-        self.scope_hint = ctk.CTkLabel(
-            self.scope_frame,
-            text="Full pg_dump of the selected PostgreSQL database.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=560,
+        self.scope_hint = self._win_hint(
+            self.scope_frame, "Full pg_dump of the selected PostgreSQL database."
         )
-        self.scope_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.scope_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
         # Schema picker — shown only for PostgreSQL "Selected Tables".
-        self.schema_pick_label = ctk.CTkLabel(self.scope_frame, text="Schema:")
-        self.schema_pick_label.grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.schema_pick_combo = ctk.CTkComboBox(
+        self.schema_pick_label = ctk.CTkLabel(
             self.scope_frame,
+            text="Schema:",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            anchor="w",
+        )
+        self.schema_pick_label.grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.schema_pick_combo = win_combo(
+            self.scope_frame,
+            self.theme,
             values=["Select a schema first"],
             command=self._on_tables_schema_selected,
+            width=280,
         )
         self.schema_pick_combo.set("")
-        self.schema_pick_combo.grid(row=3, column=0, sticky="ew", pady=(6, 0))
-        self.schema_pick_hint = ctk.CTkLabel(
-            self.scope_frame,
-            text="Choose a schema first, then pick tables from that schema.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=560,
+        self.schema_pick_combo.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        self.schema_pick_hint = self._win_hint(
+            self.scope_frame, "Choose a schema first, then pick tables from that schema."
         )
-        self.schema_pick_hint.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        self.schema_pick_hint.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         self.schema_pick_label.grid_remove()
         self.schema_pick_combo.grid_remove()
         self.schema_pick_hint.grid_remove()
 
-        self.scope_target_label = ctk.CTkLabel(self.scope_frame, text="Scope target(s):")
+        self.scope_target_label = ctk.CTkLabel(
+            self.scope_frame,
+            text="Scope target(s):",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            anchor="w",
+        )
         self.scope_target_label.grid(row=5, column=0, sticky="w", pady=(8, 0))
 
-        self.scope_target_combo = ctk.CTkComboBox(
+        self.scope_target_combo = win_combo(
             self.scope_frame,
+            self.theme,
             values=["Loading..."],
             command=self._on_scope_target_selected,
+            width=280,
         )
         self.scope_target_combo.set("")
-        self.scope_target_combo.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        self.scope_target_combo.grid(row=6, column=0, sticky="ew", pady=(4, 0))
 
-        self.scope_target_entry = ctk.CTkEntry(self.scope_frame)
-        self.scope_target_entry.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        self.scope_target_entry = win_entry(self.scope_frame, self.theme, width=280)
+        self.scope_target_entry.grid(row=6, column=0, sticky="ew", pady=(4, 0))
         self.scope_target_entry.bind("<KeyRelease>", lambda _e: self._update_command_preview())
         self.scope_target_entry.grid_remove()
 
-        self.scope_target_hint = ctk.CTkLabel(
-            self.scope_frame,
-            text="Choose a name from the dropdown.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=560,
+        self.scope_target_hint = self._win_hint(
+            self.scope_frame, "Choose a name from the dropdown."
         )
-        self.scope_target_hint.grid(row=7, column=0, sticky="ew", pady=(6, 0))
+        self.scope_target_hint.grid(row=7, column=0, sticky="ew", pady=(4, 0))
 
-        self.file_ext_label = ctk.CTkLabel(form, text="Backup Format:")
-        self.file_ext_label.grid(row=5, column=0, padx=16, pady=10, sticky="nw")
-        self.format_col = ctk.CTkFrame(form, fg_color="transparent")
-        self.format_col.grid(row=5, column=1, padx=16, pady=10, sticky="ew")
+        self.file_ext_label = self._win_label(
+            form, "Backup Format", row=5, column=0, padx=(0, 8), pady=4, sticky="ne"
+        )
+        self.format_col = self._transparent(form)
+        self.format_col.grid(row=5, column=1, pady=4, sticky="ew")
         self.format_col.grid_columnconfigure(0, weight=1)
-        self.file_ext = ctk.CTkComboBox(
+        self.file_ext = win_combo(
             self.format_col,
+            self.theme,
             values=[label for label, _ in PG_FORMAT_LABELS],
             command=self._on_file_extension_changed,
+            width=280,
         )
-        self.file_ext.set("Custom Format")
+        self.file_ext.set("Plain SQL")
         self.file_ext.grid(row=0, column=0, sticky="ew")
-        self.format_hint = ctk.CTkLabel(
+        self.format_hint = self._win_hint(
             self.format_col,
-            text=(
-                "Custom Format is compressed and usually near DB size. "
-                "Plain SQL is uncompressed text (.sql) and can be many times larger."
+            (
+                "Plain SQL writes readable .sql text (CREATE/COPY) — use this so "
+                "cat on the server shows real SQL. Custom Format writes a binary "
+                ".dump (not readable with cat). Backups saved on the Linux server "
+                "always use Plain SQL."
             ),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=560,
         )
-        self.format_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.format_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        self.command_label = ctk.CTkLabel(form, text="Command:")
-        self.command_label.grid(row=6, column=0, padx=16, pady=10, sticky="nw")
-        self.method = ctk.CTkComboBox(
-            form, values=["pg_dump"], command=self._on_method_changed
+        self.command_label = self._win_label(
+            form, "Command", row=6, column=0, padx=(0, 8), pady=4, sticky="ne"
+        )
+        self.method = win_combo(
+            form, self.theme, values=["pg_dump"], command=self._on_method_changed, width=280
         )
         self.method.set("pg_dump")
-        self.method.grid(row=6, column=1, padx=16, pady=10, sticky="ew")
+        self.method.grid(row=6, column=1, pady=4, sticky="ew")
 
-        self.collections_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.collections_frame.grid(row=8, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        # SQL Server native backup options (shown only on MSSQL connections).
+        self.mssql_frame = self._transparent(form)
+        self.mssql_frame.grid(row=7, column=0, columnspan=2, pady=4, sticky="ew")
+        self.mssql_frame.grid_columnconfigure(1, weight=1)
+        self._win_label(self.mssql_frame, "Backup kind", row=0, column=0, sticky="ne", pady=4, padx=(0, 8))
+        mssql_kind_col = self._transparent(self.mssql_frame)
+        mssql_kind_col.grid(row=0, column=1, pady=4, sticky="ew")
+        mssql_kind_col.grid_columnconfigure(0, weight=1)
+        self.mssql_kind_seg = self._win_seg(
+            mssql_kind_col, list(MSSQL_KIND_LABELS), self._on_mssql_kind_changed
+        )
+        self.mssql_kind_seg.set("Full")
+        self.mssql_kind_seg.grid(row=0, column=0, sticky="w")
+        self.mssql_kind_hint = self._win_hint(mssql_kind_col, MSSQL_KIND_LABELS["Full"])
+        self.mssql_kind_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+
+        self._win_label(self.mssql_frame, "Options", row=1, column=0, sticky="ne", pady=4, padx=(0, 8))
+        mssql_opts_col = self._transparent(self.mssql_frame)
+        mssql_opts_col.grid(row=1, column=1, pady=4, sticky="ew")
+        self.mssql_checksum_var = ctk.BooleanVar(value=True)
+        self.mssql_verify_var = ctk.BooleanVar(value=True)
+        self.mssql_compress_var = ctk.BooleanVar(value=False)
+        self.mssql_copy_only_var = ctk.BooleanVar(value=False)
+        self.mssql_checksum_cb = win_check(
+            mssql_opts_col, self.theme, text="Checksum (detects damaged pages)",
+            variable=self.mssql_checksum_var, command=self._update_command_preview,
+        )
+        self.mssql_verify_cb = win_check(
+            mssql_opts_col, self.theme, text="Verify after backup (RESTORE VERIFYONLY)",
+            variable=self.mssql_verify_var, command=self._update_command_preview,
+        )
+        self.mssql_compress_cb = win_check(
+            mssql_opts_col, self.theme, text="Compress the backup",
+            variable=self.mssql_compress_var, command=self._update_command_preview,
+        )
+        self.mssql_copy_only_cb = win_check(
+            mssql_opts_col, self.theme, text="Copy-only (does not disturb the backup chain)",
+            variable=self.mssql_copy_only_var, command=self._update_command_preview,
+        )
+        for index, cb in enumerate(
+            (self.mssql_checksum_cb, self.mssql_verify_cb, self.mssql_compress_cb, self.mssql_copy_only_cb)
+        ):
+            cb.grid(row=index, column=0, sticky="w", pady=2)
+        self.mssql_server_hint = self._win_hint(self.mssql_frame, "", wraplength=520)
+        self.mssql_server_hint.grid(row=2, column=1, sticky="w")
+        self.mssql_frame.grid_remove()
+
+        self.collections_frame = self._transparent(form)
+        self.collections_frame.grid(row=8, column=0, columnspan=2, pady=4, sticky="ew")
         self.collections_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.collections_frame, text="Collection:").grid(row=0, column=0, sticky="w", pady=6)
+        self._win_label(
+            self.collections_frame, "Collection", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
 
-        coll_row = ctk.CTkFrame(self.collections_frame, fg_color="transparent")
-        coll_row.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        coll_row = self._transparent(self.collections_frame)
+        coll_row.grid(row=0, column=1, pady=4, sticky="ew")
         coll_row.grid_columnconfigure(0, weight=1)
 
-        self.collection_combo = ctk.CTkComboBox(
+        self.collection_combo = win_combo(
             coll_row,
+            self.theme,
             values=["All collections"],
             command=self._on_collection_changed,
+            width=220,
         )
         self.collection_combo.set("All collections")
         self.collection_combo.grid(row=0, column=0, sticky="ew")
 
-        ctk.CTkButton(
-            coll_row,
-            text="Load Collections",
-            width=130,
-            command=self._load_collections,
+        win_button(
+            coll_row, self.theme, text="Load Collections", command=self._load_collections, width=120
         ).grid(row=0, column=1, padx=(8, 0))
 
         ctk.CTkLabel(
             self.collections_frame,
             text="Collections in selected database — click one for a single-collection backup:",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("text_primary"),
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 4))
 
-        self.collections_list = ctk.CTkScrollableFrame(
+        self.collections_list = themed_scrollable_frame(
             self.collections_frame,
+            self.theme,
             height=120,
-            fg_color=self.theme.c("bg_elevated"),
-            corner_radius=8,
+            fg_color=self.theme.c("surface"),
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border"),
         )
         self.collections_list.grid(row=2, column=0, columnspan=2, sticky="ew")
 
         self.collection_scope_label = ctk.CTkLabel(
             self.collections_frame,
             text="Scope: all collections in this database",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=self.theme.c("primary"),
+            font=self.theme.font(9, weight="bold"),
+            text_color=self.theme.c("text_heading"),
             anchor="w",
         )
         self.collection_scope_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
@@ -1039,7 +1288,7 @@ class BackupView(BaseView):
         self.collection_size_label = ctk.CTkLabel(
             self.collections_frame,
             text="",
-            font=ctk.CTkFont(size=12),
+            font=self.theme.font(9),
             text_color=self.theme.c("text_secondary"),
             anchor="w",
             justify="left",
@@ -1047,181 +1296,176 @@ class BackupView(BaseView):
         )
         self.collection_size_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
-        ctk.CTkLabel(
+        self._win_hint(
             self.collections_frame,
-            text=(
+            (
                 "Click a collection to select it for a single-collection backup "
                 "(adds --collection to mongodump). Choose “All collections” for the full database."
             ),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=560,
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
-        self.destination_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.destination_frame.grid(row=9, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.destination_frame = self._transparent(form)
+        self.destination_frame.grid(row=9, column=0, columnspan=2, pady=4, sticky="ew")
         self.destination_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.destination_frame, text="Backup destination:").grid(
-            row=0, column=0, sticky="nw", pady=6
+        self._win_label(
+            self.destination_frame,
+            "Backup destination",
+            row=0,
+            column=0,
+            sticky="ne",
+            pady=4,
+            padx=(0, 8),
         )
-        dest_col = ctk.CTkFrame(self.destination_frame, fg_color="transparent")
-        dest_col.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        dest_col = self._transparent(self.destination_frame)
+        dest_col.grid(row=0, column=1, pady=4, sticky="ew")
         dest_col.grid_columnconfigure(0, weight=1)
 
-        self.destination_seg = ctk.CTkSegmentedButton(
+        self.destination_seg = self._win_seg(
             dest_col,
-            values=["Local Server", "Linux Server", "Remote Linux Server"],
-            command=self._on_destination_changed,
+            ["Local Server", "Linux Server", "Remote Linux Server"],
+            self._on_destination_changed,
         )
         self.destination_seg.set("Local Server")
         self.destination_seg.grid(row=0, column=0, sticky="w")
 
-        self.destination_hint = ctk.CTkLabel(
-            dest_col,
-            text="Save the backup on this PC (Local Server).",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=560,
+        self.destination_hint = self._win_hint(
+            dest_col, "Save the backup on this PC (Local Server)."
         )
-        self.destination_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.destination_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        self.output_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.output_frame.grid(row=10, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.output_frame = self._transparent(form)
+        self.output_frame.grid(row=10, column=0, columnspan=2, pady=4, sticky="ew")
         self.output_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.output_frame, text="Local backup path:").grid(
-            row=0, column=0, sticky="w", pady=6
+        self.output_label = self._win_label(
+            self.output_frame, "Local backup path", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
         )
 
-        output_path_row = ctk.CTkFrame(self.output_frame, fg_color="transparent")
-        output_path_row.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        output_path_row = self._transparent(self.output_frame)
+        output_path_row.grid(row=0, column=1, pady=4, sticky="ew")
         output_path_row.grid_columnconfigure(0, weight=1)
 
-        self.output_dir_entry = ctk.CTkEntry(
+        self.output_dir_entry = win_entry(
             output_path_row,
-            placeholder_text="File or folder path — type or browse any backup location",
+            self.theme,
+            placeholder="File or folder path — type or browse any backup location",
+            width=320,
         )
         self.output_dir_entry.grid(row=0, column=0, sticky="ew")
         self.output_dir_entry.bind("<KeyRelease>", lambda _e: self._on_output_dir_changed())
 
-        ctk.CTkButton(
-            output_path_row,
-            text="File",
-            width=60,
-            command=self._browse_backup_file,
-        ).grid(row=0, column=1, padx=(8, 0))
+        self.output_file_btn = win_button(
+            output_path_row, self.theme, text="File", command=self._browse_backup_file, width=75
+        )
+        self.output_file_btn.grid(row=0, column=1, padx=(8, 0))
+        self.output_folder_btn = win_button(
+            output_path_row, self.theme, text="Folder", command=self._browse_backup_folder, width=75
+        )
+        self.output_folder_btn.grid(row=0, column=2, padx=(6, 0))
 
-        ctk.CTkButton(
-            output_path_row,
-            text="Folder",
-            width=70,
-            command=self._browse_backup_folder,
-        ).grid(row=0, column=2, padx=(6, 0))
-
-        self.backup_path_hint = ctk.CTkLabel(
+        self.backup_path_hint = self._win_hint(
             self.output_frame,
-            text=(
+            (
                 "Pick a file or folder on this PC where the backup will be saved. "
                 "No default path — select it manually each time."
             ),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=560,
         )
-        self.backup_path_hint.grid(row=1, column=1, padx=(12, 0), sticky="w")
+        self.backup_path_hint.grid(row=1, column=1, sticky="w")
 
-        self.mongo_options_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.mongo_options_frame.grid(row=11, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.mongo_options_frame = self._transparent(form)
+        self.mongo_options_frame.grid(row=11, column=0, columnspan=2, pady=4, sticky="ew")
         self.mongo_options_frame.grid_columnconfigure(1, weight=1)
 
-        self.mongo_folder_label = ctk.CTkLabel(self.mongo_options_frame, text="Backup folder:")
-        self.mongo_folder_label.grid(row=0, column=0, sticky="w", pady=6)
-        self.backup_folder_entry = ctk.CTkEntry(
+        self.mongo_folder_label = self._win_label(
             self.mongo_options_frame,
-            placeholder_text="e.g. db_backup or prod_db1 (timestamp added automatically)",
+            "Backup folder",
+            row=0,
+            column=0,
+            sticky="e",
+            pady=4,
+            padx=(0, 8),
         )
-        self.backup_folder_entry.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self.backup_folder_entry = win_entry(
+            self.mongo_options_frame,
+            self.theme,
+            placeholder="e.g. db_backup or prod_db1 (timestamp added automatically)",
+            width=280,
+        )
+        self.backup_folder_entry.grid(row=0, column=1, pady=4, sticky="ew")
         self.backup_folder_entry.bind("<KeyRelease>", lambda _e: self._update_command_preview())
 
-        self.mongo_folder_hint = ctk.CTkLabel(
+        self.mongo_folder_hint = self._win_hint(
             self.mongo_options_frame,
-            text="Optional. Use <timestamp> in the name to control where the date is added.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
+            "Optional. Use <timestamp> in the name to control where the date is added.",
         )
-        self.mongo_folder_hint.grid(row=1, column=1, padx=(12, 0), sticky="w")
+        self.mongo_folder_hint.grid(row=1, column=1, sticky="w")
 
         self.gzip_var = ctk.BooleanVar(value=False)
-        self.gzip_cb = ctk.CTkCheckBox(
+        self.gzip_cb = win_check(
             self.mongo_options_frame,
+            self.theme,
             text="Gzip archive (--gzip)",
             variable=self.gzip_var,
             command=self._update_command_preview,
         )
-        self.gzip_cb.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.gzip_cb.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
-        self.remote_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.remote_frame.grid(row=12, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.remote_frame = self._transparent(form)
+        self.remote_frame.grid(row=12, column=0, columnspan=2, pady=4, sticky="ew")
         self.remote_frame.grid_columnconfigure(1, weight=1)
 
-        self.remote_binary_label = ctk.CTkLabel(self.remote_frame, text="Mongodump binary:")
-        self.remote_binary_label.grid(row=0, column=0, sticky="w", pady=6)
-        self.remote_binary = ctk.CTkEntry(self.remote_frame)
-        self.remote_binary.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self.remote_binary_label = self._win_label(
+            self.remote_frame, "Mongodump binary", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        self.remote_binary = win_entry(self.remote_frame, self.theme, width=280)
+        self.remote_binary.grid(row=0, column=1, pady=4, sticky="ew")
         self.remote_binary.bind("<KeyRelease>", lambda _e: self._update_command_preview())
 
-        ctk.CTkLabel(self.remote_frame, text="Server path:").grid(row=1, column=0, sticky="nw", pady=6)
-        remote_dir_col = ctk.CTkFrame(self.remote_frame, fg_color="transparent")
-        remote_dir_col.grid(row=1, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self._win_label(
+            self.remote_frame, "Server path", row=1, column=0, sticky="ne", pady=4, padx=(0, 8)
+        )
+        remote_dir_col = self._transparent(self.remote_frame)
+        remote_dir_col.grid(row=1, column=1, pady=4, sticky="ew")
         remote_dir_col.grid_columnconfigure(0, weight=1)
 
-        self.remote_dir_entry = ctk.CTkEntry(
+        self.remote_dir_entry = win_entry(
             remote_dir_col,
-            placeholder_text="Linux folder on the server, e.g. /mnt/backup",
+            self.theme,
+            placeholder="Type a folder path, or browse and click Select folder",
+            width=320,
         )
         self.remote_dir_entry.grid(row=0, column=0, sticky="ew")
-        self.remote_dir_entry.bind("<KeyRelease>", lambda _e: self._update_command_preview())
+        self.remote_dir_entry.bind("<KeyRelease>", lambda _e: self._on_remote_dir_typed())
 
-        ssh_row = ctk.CTkFrame(self.remote_frame, fg_color="transparent")
+        ssh_row = self._transparent(self.remote_frame)
         ssh_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 4))
         ssh_row.grid_columnconfigure(0, weight=1)
 
         self.ssh_status_label = ctk.CTkLabel(
             ssh_row,
             text="",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(8),
+            text_color=self.theme.c("text_secondary"),
             justify="left",
             anchor="w",
             wraplength=520,
         )
         self.ssh_status_label.grid(row=0, column=0, sticky="ew")
 
-        ctk.CTkButton(
-            ssh_row,
-            text="Test SSH",
-            width=90,
-            command=self._test_ssh_connection,
+        win_button(
+            ssh_row, self.theme, text="Test SSH", command=self._test_ssh_connection, width=75
         ).grid(row=0, column=1, padx=(8, 0), sticky="e")
 
         ctk.CTkLabel(
             self.remote_frame,
             text="Browse folders on the Linux server",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("text_primary"),
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 4))
 
         self._remote_browser: RemoteDirectoryBrowser | None = None
-        browser_host = ctk.CTkFrame(self.remote_frame, fg_color="transparent")
+        browser_host = self._transparent(self.remote_frame)
         browser_host.grid(row=4, column=0, columnspan=2, sticky="ew")
         browser_host.grid_columnconfigure(0, weight=1)
         self._remote_browser = RemoteDirectoryBrowser(
@@ -1233,85 +1477,86 @@ class BackupView(BaseView):
         )
         self._remote_browser.grid(row=0, column=0, sticky="ew")
 
-        self.remote_path_hint = ctk.CTkLabel(
+        self.remote_path_hint = self._win_hint(
             self.remote_frame,
-            text=(
-                "Select a folder on the Linux server where the backup file will be written. "
+            (
+                "Backup is written only to the Server path you choose "
+                "(type it, or browse and click Select folder). "
                 "Requires SSH enabled on the connection."
             ),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=560,
         )
         self.remote_path_hint.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        self.other_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.other_frame.grid(row=13, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.other_frame = self._transparent(form)
+        self.other_frame.grid(row=13, column=0, columnspan=2, pady=4, sticky="ew")
         self.other_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.other_frame, text="Linux host:").grid(row=0, column=0, sticky="w", pady=6)
-        self.other_ssh_host = ctk.CTkEntry(self.other_frame, placeholder_text="e.g. 192.168.1.50")
-        self.other_ssh_host.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self._win_label(
+            self.other_frame, "Linux host", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        self.other_ssh_host = win_entry(
+            self.other_frame, self.theme, placeholder="e.g. 192.168.1.50", width=280
+        )
+        self.other_ssh_host.grid(row=0, column=1, pady=4, sticky="ew")
         self.other_ssh_host.bind("<KeyRelease>", lambda _e: self._on_other_ssh_changed())
 
-        ctk.CTkLabel(self.other_frame, text="SSH port:").grid(row=1, column=0, sticky="w", pady=6)
-        self.other_ssh_port = ctk.CTkEntry(self.other_frame, placeholder_text="22")
-        self.other_ssh_port.insert(0, "22")
-        self.other_ssh_port.grid(row=1, column=1, padx=(12, 0), pady=6, sticky="ew")
-
-        ctk.CTkLabel(self.other_frame, text="Linux username:").grid(row=2, column=0, sticky="w", pady=6)
-        self.other_ssh_user = ctk.CTkEntry(
-            self.other_frame, placeholder_text="e.g. ubuntu, root, techadmin"
+        self._win_label(
+            self.other_frame, "SSH port", row=1, column=0, sticky="e", pady=4, padx=(0, 8)
         )
-        self.other_ssh_user.grid(row=2, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self.other_ssh_port = win_entry(self.other_frame, self.theme, placeholder="22", width=120)
+        self.other_ssh_port.insert(0, "22")
+        self.other_ssh_port.grid(row=1, column=1, pady=4, sticky="w")
+
+        self._win_label(
+            self.other_frame, "Linux username", row=2, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        self.other_ssh_user = win_entry(
+            self.other_frame, self.theme, placeholder="e.g. ubuntu, root, techadmin", width=280
+        )
+        self.other_ssh_user.grid(row=2, column=1, pady=4, sticky="ew")
         self.other_ssh_user.bind("<KeyRelease>", lambda _e: self._on_other_ssh_changed())
 
-        ctk.CTkLabel(self.other_frame, text="Linux password:").grid(row=3, column=0, sticky="w", pady=6)
-        other_pw_row = ctk.CTkFrame(self.other_frame, fg_color="transparent")
-        other_pw_row.grid(row=3, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self._win_label(
+            self.other_frame, "Linux password", row=3, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        other_pw_row = self._transparent(self.other_frame)
+        other_pw_row.grid(row=3, column=1, pady=4, sticky="ew")
         other_pw_row.grid_columnconfigure(0, weight=1)
-        self.other_ssh_password = ctk.CTkEntry(
-            other_pw_row, placeholder_text="password", show="*"
+        self.other_ssh_password = win_entry(
+            other_pw_row, self.theme, placeholder="password", width=220, show="*"
         )
         self.other_ssh_password.grid(row=0, column=0, sticky="ew")
         self.other_ssh_password.bind("<KeyRelease>", lambda _e: self._on_other_ssh_changed())
-        self.other_ssh_password_toggle = ctk.CTkButton(
+        self.other_ssh_password_toggle = win_button(
             other_pw_row,
-            text="👁",
-            width=40,
-            fg_color=self.theme.c("bg_elevated"),
-            hover_color=self.theme.c("bg_card_hover"),
-            text_color=self.theme.c("text_primary"),
-            border_width=1,
-            border_color=self.theme.c("border"),
-            font=ctk.CTkFont(size=16),
+            self.theme,
+            text="Show",
             command=self._toggle_other_ssh_password_visibility,
+            width=75,
         )
         self.other_ssh_password_toggle.grid(row=0, column=1, padx=(8, 0))
 
-        other_connect_row = ctk.CTkFrame(self.other_frame, fg_color="transparent")
+        other_connect_row = self._transparent(self.other_frame)
         other_connect_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 6))
-        ctk.CTkButton(
+        win_default_button(
             other_connect_row,
+            self.theme,
             text="Connect & Browse",
-            width=150,
             command=self._connect_other_server,
-            fg_color=self.theme.c("primary"),
-            hover_color=self.theme.c("primary_hover"),
+            width=120,
         ).pack(side="left")
-        ctk.CTkButton(
+        win_button(
             other_connect_row,
+            self.theme,
             text="Use connection SSH",
-            width=150,
             command=self._apply_connection_ssh_to_other_form,
+            width=130,
         ).pack(side="left", padx=(8, 0))
         self.other_connect_hint = ctk.CTkLabel(
             other_connect_row,
             text="Fill host, username, and password, then click Connect & Browse.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(8),
+            text_color=self.theme.c("text_secondary"),
             anchor="w",
         )
         self.other_connect_hint.pack(side="left", padx=(12, 0))
@@ -1319,36 +1564,46 @@ class BackupView(BaseView):
         self.other_ssh_status = ctk.CTkFrame(
             self.other_frame,
             fg_color=self.theme.c("success_muted"),
-            corner_radius=8,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("success"),
         )
         self.other_ssh_status.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self.other_ssh_status.grid_columnconfigure(0, weight=1)
         self.other_ssh_status_label = ctk.CTkLabel(
             self.other_ssh_status,
             text="",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("success"),
             anchor="w",
             justify="left",
         )
-        self.other_ssh_status_label.grid(row=0, column=0, padx=12, pady=10, sticky="ew")
+        self.other_ssh_status_label.grid(row=0, column=0, padx=8, pady=6, sticky="ew")
         self.other_ssh_status.grid_remove()
 
-        self.other_browse_section = ctk.CTkFrame(self.other_frame, fg_color="transparent")
+        self.other_browse_section = self._transparent(self.other_frame)
         self.other_browse_section.grid(row=6, column=0, columnspan=2, sticky="ew")
         self.other_browse_section.grid_columnconfigure(1, weight=1)
         self.other_browse_section.grid_remove()
 
-        ctk.CTkLabel(self.other_browse_section, text="Server path:").grid(
-            row=0, column=0, sticky="nw", pady=6
+        self._win_label(
+            self.other_browse_section,
+            "Server path",
+            row=0,
+            column=0,
+            sticky="ne",
+            pady=4,
+            padx=(0, 8),
         )
-        other_dir_col = ctk.CTkFrame(self.other_browse_section, fg_color="transparent")
-        other_dir_col.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        other_dir_col = self._transparent(self.other_browse_section)
+        other_dir_col.grid(row=0, column=1, pady=4, sticky="ew")
         other_dir_col.grid_columnconfigure(0, weight=1)
 
-        self.other_dir_entry = ctk.CTkEntry(
+        self.other_dir_entry = win_entry(
             other_dir_col,
-            placeholder_text="Folder on the Remote Linux Server, e.g. /mnt/backup",
+            self.theme,
+            placeholder="Folder on the Remote Linux Server, e.g. /mnt/backup",
+            width=320,
         )
         self.other_dir_entry.grid(row=0, column=0, sticky="ew")
         self.other_dir_entry.bind("<KeyRelease>", self._on_other_dir_typed)
@@ -1356,11 +1611,11 @@ class BackupView(BaseView):
         ctk.CTkLabel(
             self.other_browse_section,
             text="Browse Remote Linux Server",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("text_primary"),
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 4))
 
-        other_browser_host = ctk.CTkFrame(self.other_browse_section, fg_color="transparent")
+        other_browser_host = self._transparent(self.other_browse_section)
         other_browser_host.grid(row=2, column=0, columnspan=2, sticky="ew")
         other_browser_host.grid_columnconfigure(0, weight=1)
         self._other_browser = RemoteDirectoryBrowser(
@@ -1373,63 +1628,76 @@ class BackupView(BaseView):
         self._other_browser.grid(row=0, column=0, sticky="ew")
         self._other_browser.set_enabled(False)
 
-        ctk.CTkLabel(form, text="Preview:").grid(row=14, column=0, padx=16, pady=10, sticky="nw")
-        self.command_preview = ctk.CTkTextbox(form, height=88, activate_scrollbars=True)
-        self.command_preview.grid(row=14, column=1, padx=16, pady=10, sticky="ew")
+        self._win_label(form, "Preview", row=14, column=0, padx=(0, 8), pady=4, sticky="ne")
+        self.command_preview = ctk.CTkTextbox(
+            form,
+            height=88,
+            activate_scrollbars=True,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_entry"),
+            fg_color=self.theme.c("surface"),
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9, mono=True),
+        )
+        self.command_preview.grid(row=14, column=1, pady=4, sticky="ew")
         self.command_preview.configure(state="disabled")
 
-        btn_frame = ctk.CTkFrame(form, fg_color="transparent")
-        btn_frame.grid(row=15, column=0, columnspan=2, padx=16, pady=(4, 16), sticky="ew")
+        btn_frame = self._transparent(form)
+        btn_frame.grid(row=15, column=0, columnspan=2, pady=(8, 8), sticky="ew")
 
-        # Same charcoal/primary CTA as Migration "Start Migration".
         primary_button(
             btn_frame,
             self.theme,
             text="Run Backup",
             command=self._run_backup,
-            width=140,
-            height=38,
-        ).pack(side="left", padx=(0, 10))
-
-        # Apply Retention — disabled in UI for now; backend apply_retention_policy() kept for future use.
+            width=100,
+        ).pack(side="left", padx=(0, 6))
 
         secondary_button(
             btn_frame,
             self.theme,
             text="List Backups",
             command=self._list_backups,
-            width=120,
-            height=38,
+            width=100,
         ).pack(side="left")
 
-        progress_frame = ctk.CTkFrame(scroll, fg_color="transparent")
-        progress_frame.pack(fill="x", pady=(0, 8))
+        progress_shell, progress_body = card(scroll, self.theme, title="Progress")
+        progress_shell.pack(fill="x", pady=(0, 8))
 
-        self.progress = ctk.CTkProgressBar(progress_frame)
-        self.progress.set(0)
+        self.progress = win_progress(progress_body, self.theme)
         self.progress.pack(fill="x", pady=(0, 6))
 
-        self.status_label = ctk.CTkLabel(progress_frame, text="Ready", font=ctk.CTkFont(size=12))
+        self.status_label = ctk.CTkLabel(
+            progress_body,
+            text="Ready",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            anchor="w",
+        )
         self.status_label.pack(anchor="w")
 
-        results_card = self.card_frame(scroll)
-        results_card.pack(fill="both", expand=True, pady=(0, 8))
-        results_card.grid_columnconfigure(0, weight=1)
-        results_card.grid_rowconfigure(1, weight=1)
+        results_shell, results_body = card(scroll, self.theme, title="Results")
+        results_shell.pack(fill="both", expand=True, pady=(0, 8))
+        results_body.grid_columnconfigure(0, weight=1)
+        results_body.grid_rowconfigure(0, weight=1)
 
-        ctk.CTkLabel(
-            results_card,
-            text="Results",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=self.theme.c("text_primary"),
-        ).grid(row=0, column=0, padx=16, pady=(14, 8), sticky="w")
-
-        self._results_host = ctk.CTkFrame(results_card, fg_color="transparent")
-        self._results_host.grid(row=1, column=0, padx=16, pady=(0, 16), sticky="nsew")
+        self._results_host = self._transparent(results_body)
+        self._results_host.grid(row=0, column=0, sticky="nsew")
         self._results_host.grid_columnconfigure(0, weight=1)
         self._results_host.grid_rowconfigure(0, weight=1)
 
-        self.results = ctk.CTkTextbox(self._results_host, height=160, activate_scrollbars=True)
+        self.results = ctk.CTkTextbox(
+            self._results_host,
+            height=160,
+            activate_scrollbars=True,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_entry"),
+            fg_color=self.theme.c("surface"),
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9, mono=True),
+        )
         self.results.grid(row=0, column=0, sticky="nsew")
 
     def _active_db_type(self) -> DatabaseType:
@@ -1441,6 +1709,7 @@ class BackupView(BaseView):
         self._category = BackupCategory.PHYSICAL if value == "Physical" else BackupCategory.LOGICAL
         self.category_hint.configure(text=category_description(self._category))
         self._refresh_methods()
+        self._reapply_database_dropdown_options()
 
     def _on_file_extension_changed(self, _value: str | None = None) -> None:
         self._update_command_preview()
@@ -1951,16 +2220,32 @@ class BackupView(BaseView):
             current_scope = self.scope_combo.get()
             if current_scope not in PG_SCOPE_LABEL_TO_VALUE:
                 self.scope_combo.set("Entire Database")
-            self.file_ext.configure(values=[label for label, _ in PG_FORMAT_LABELS])
-            current_fmt = self.file_ext.get()
-            if current_fmt not in PG_FORMAT_LABEL_TO_VALUE:
-                self.file_ext.set("Custom Format")
-            self.format_hint.configure(
-                text=(
-                    "Custom Format is compressed and usually near DB size. "
-                    "Plain SQL is uncompressed text (.sql) and can be many times larger."
+            # When saving on the Linux server, only Plain SQL is allowed (cat-readable).
+            remote_dest = False
+            try:
+                remote_dest = self._backup_source_type() != BackupSourceType.LOCAL
+            except Exception:
+                remote_dest = False
+            if remote_dest:
+                self.file_ext.configure(values=["Plain SQL"])
+                self.file_ext.set("Plain SQL")
+                self.format_hint.configure(
+                    text=(
+                        "Server-side backups always write Plain SQL (.sql) so "
+                        "`cat` shows CREATE TABLE / COPY text — never a binary dump."
+                    )
                 )
-            )
+            else:
+                self.file_ext.configure(values=[label for label, _ in PG_FORMAT_LABELS])
+                current_fmt = self.file_ext.get()
+                if current_fmt not in PG_FORMAT_LABEL_TO_VALUE:
+                    self.file_ext.set("Plain SQL")
+                self.format_hint.configure(
+                    text=(
+                        "Plain SQL writes readable .sql text (CREATE/COPY). "
+                        "Custom Format writes a binary .dump (not readable with cat)."
+                    )
+                )
 
     def _sync_scope_visibility(self) -> None:
         if not hasattr(self, "scope_combo"):
@@ -2062,7 +2347,7 @@ class BackupView(BaseView):
         if not self._show_pg_file_extension():
             return None
         label = self.file_ext.get()
-        return PG_FORMAT_LABEL_TO_VALUE.get(label, PgDumpFormat.CUSTOM)
+        return PG_FORMAT_LABEL_TO_VALUE.get(label, PgDumpFormat.PLAIN)
 
     def _selected_mysql_dump_format(self) -> MySQLDumpFormat | None:
         if not self._show_mysql_file_extension():
@@ -2084,11 +2369,108 @@ class BackupView(BaseView):
         return "dump"
 
     def _on_method_changed(self, _value: str | None = None) -> None:
+        if self._pg_logical_all_databases_enabled() and hasattr(self, "database"):
+            label = self.method.get()
+            cluster = self._pg_cluster_option_label()
+            if label == method_label(BackupMethod.PG_DUMPALL) or label == BackupMethod.PG_DUMPALL.value:
+                if self.database.get().strip() not in _PG_CLUSTER_LABELS:
+                    values = list(self.database.cget("values") or [])
+                    if cluster not in values:
+                        names = [name for name in values if name not in _IGNORED_DATABASE_VALUES]
+                        self.database.configure(values=[cluster, *names])
+                    self.database.set(cluster)
+            elif (
+                (label == method_label(BackupMethod.PG_DUMP) or label == BackupMethod.PG_DUMP.value)
+                and self.database.get().strip() in _PG_CLUSTER_LABELS
+            ):
+                names = self._database_names_from_dropdown()
+                connected = (self.connection.database or "").strip() if self.connection else ""
+                if connected and connected in names:
+                    self.database.set(connected)
+                elif names:
+                    self.database.set(names[0])
         self._sync_form_state()
+        self._update_command_preview()
+
+    def _is_mssql_session(self) -> bool:
+        return self._active_db_type() == DatabaseType.MSSQL
+
+    def _on_mssql_kind_changed(self, value: str | None = None) -> None:
+        kind = value or self.mssql_kind_seg.get()
+        self.mssql_kind_hint.configure(text=MSSQL_KIND_LABELS.get(kind, ""))
+        # A differential backup cannot be copy-only.
+        if kind == "Differential":
+            self.mssql_copy_only_var.set(False)
+            self.mssql_copy_only_cb.configure(state="disabled")
+        else:
+            self.mssql_copy_only_cb.configure(state="normal")
+        self._update_command_preview()
+
+    def _selected_mssql_mode(self) -> BackupMode:
+        return BackupMode(MSSQL_KIND_MODES.get(self.mssql_kind_seg.get(), "full"))
+
+    def _sync_mssql_mode(self) -> None:
+        """SQL Server only has native (physical) backups; lock the type and show its options."""
+        if not hasattr(self, "mssql_frame"):
+            return
+        if self._is_mssql_session():
+            if self._category != BackupCategory.PHYSICAL:
+                self._category = BackupCategory.PHYSICAL
+            self.category_seg.set("Physical")
+            self.category_seg.configure(state="disabled")
+            self.category_hint.configure(
+                text="SQL Server native backup: the server writes a .bak / .trn file on its own machine."
+            )
+            self.mssql_frame.grid()
+            if self._selected_destination() != "Local Server":
+                self.destination_seg.set("Local Server")
+        else:
+            self.mssql_frame.grid_remove()
+            self.category_seg.configure(state="normal")
+            self.category_seg.set("Physical" if self._category == BackupCategory.PHYSICAL else "Logical")
+            self.category_hint.configure(text=category_description(self._category))
+
+    def _load_mssql_server_info(self) -> None:
+        """Ask the server for its default backup folder / edition without blocking the UI."""
+        if not self._is_mssql_session() or not self.connection:
+            return
+        profile = self.get_active_profile()
+
+        def task() -> None:
+            try:
+                info = self.service.mssql_server_info(profile)
+            except Exception as exc:  # shown as a hint; backup still reports the real error
+                message = str(exc)
+                self.after(0, lambda: self.mssql_server_hint.configure(text=message))
+                return
+            self.after(0, lambda: self._apply_mssql_server_info(info))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _apply_mssql_server_info(self, info: dict) -> None:
+        self._mssql_info = info
+        if not self._is_mssql_session():
+            return
+        folder = info.get("backup_dir") or ""
+        where = "this PC" if info.get("is_local") else f"the SQL Server machine ({info.get('server_name') or 'remote'})"
+        parts = [f"{info.get('edition') or 'SQL Server'} on {where}."]
+        if folder:
+            parts.append(f"Leave the path empty to use the server's default backup folder: {folder}")
+        if info.get("is_express"):
+            parts.append("This edition cannot compress backups.")
+            self.mssql_compress_var.set(False)
+            self.mssql_compress_cb.configure(state="disabled")
+        else:
+            self.mssql_compress_cb.configure(state="normal")
+        self.mssql_server_hint.configure(text=" ".join(parts))
+        # Always allow browsing the SQL Server machine (xp_dirtree), even when remote.
+        self.output_file_btn.configure(state="normal")
+        self.output_folder_btn.configure(state="normal")
         self._update_command_preview()
 
     def _refresh_methods(self) -> None:
         db_type = self._active_db_type()
+        self._sync_mssql_mode()
         methods = backup_methods_for(db_type, self._category)
         labels = [method_label(m) for m in methods] if methods else ["(not available)"]
 
@@ -2103,6 +2485,8 @@ class BackupView(BaseView):
         self._sync_pg_file_extension_visibility()
         self._load_scope_targets()
         self._update_command_preview()
+        if self._is_mssql_session() and not self._mssql_info:
+            self._load_mssql_server_info()
 
     def _on_output_dir_changed(self) -> None:
         path = self.output_dir_entry.get().strip()
@@ -2123,6 +2507,9 @@ class BackupView(BaseView):
         return None
 
     def _browse_backup_file(self) -> None:
+        if self._is_mssql_session():
+            self._browse_mssql_server_path(mode="file")
+            return
         path = filedialog.asksaveasfilename(
             title="Choose backup file location",
             initialdir=self._browse_initial_dir(),
@@ -2139,12 +2526,57 @@ class BackupView(BaseView):
             self._apply_backup_path(path)
 
     def _browse_backup_folder(self) -> None:
+        if self._is_mssql_session():
+            self._browse_mssql_server_path(mode="folder")
+            return
         path = filedialog.askdirectory(
             title="Select folder on this PC to save backup files",
             initialdir=self._browse_initial_dir(),
         )
         if path:
             self._apply_backup_path(path)
+
+    def _browse_mssql_server_path(self, *, mode: str) -> None:
+        """Open a picker that lists folders on the connected SQL Server machine."""
+        if not self.connection:
+            if hasattr(self, "status_label"):
+                self.status_label.configure(
+                    text="Connect to SQL Server first, then choose a backup path.",
+                    text_color=self.theme.c("error"),
+                )
+            return
+        from desktop.mssql_path_dialog import choose_mssql_server_path
+
+        kind = self.mssql_kind_seg.get() if hasattr(self, "mssql_kind_seg") else "Full"
+        default_ext = ".trn" if kind == "Transaction log" else ".bak"
+        database = self._backup_database_name() or "database"
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        default_name = f"{database}_{'log' if default_ext == '.trn' else 'full'}_{stamp}{default_ext}"
+
+        current = self.output_dir_entry.get().strip() or self._local_output_dir
+        info = self._mssql_info or {}
+        initial = current
+        if current.lower().endswith((".bak", ".trn", ".bkp")):
+            cut = max(current.rfind("\\"), current.rfind("/"))
+            initial = current[:cut] if cut > 0 else (info.get("backup_dir") or "")
+            default_name = current[cut + 1 :] if cut >= 0 else default_name
+        elif not initial:
+            initial = str(info.get("backup_dir") or "")
+
+        profile = self.get_active_profile()
+
+        def list_directory(path: str) -> dict:
+            return self.service.list_mssql_directory(profile, path)
+
+        choose_mssql_server_path(
+            self,
+            self.theme,
+            list_directory=list_directory,
+            initial_path=initial,
+            mode=mode,
+            default_filename=default_name,
+            on_chosen=self._apply_backup_path,
+        )
 
     def _browse_output_dir(self) -> None:
         # Compatibility alias used by older callers.
@@ -2218,10 +2650,13 @@ class BackupView(BaseView):
             self._prefill_other_ssh_if_empty()
         if self._is_server_backup():
             self._ensure_remote_path_default()
+        # Server destinations lock Backup Format to Plain SQL (cat-readable).
+        self._configure_scope_format_options()
         self._update_command_preview()
 
     def _on_database_changed(self, _event=None) -> None:
         self._scope_selected_targets = []
+        self._sync_pg_all_databases_method()
         self._sync_destination_fields()
         self._load_scope_targets()
         self._update_command_preview()
@@ -2241,15 +2676,45 @@ class BackupView(BaseView):
 
         threading.Thread(target=task, daemon=True).start()
 
+    def _database_names_from_dropdown(self) -> list[str]:
+        if not hasattr(self, "database"):
+            return []
+        return [
+            str(name)
+            for name in (self.database.cget("values") or [])
+            if str(name) not in _IGNORED_DATABASE_VALUES
+        ]
+
+    def _reapply_database_dropdown_options(self) -> None:
+        """Refresh All databases visibility when Backup Type (logical/physical) changes."""
+        if not hasattr(self, "database"):
+            return
+        names = self._database_names_from_dropdown()
+        if names or self._is_mongodb_session() or self._pg_logical_all_databases_enabled():
+            self._set_database_values(names)
+
     def _set_database_values(self, names: list[str]) -> None:
         current = self.database.get().strip()
         if self._is_mongodb_session():
-            values = [ALL_DATABASES_LABEL, *names]
+            cluster_label = ALL_DATABASES_LABEL
+            values = [cluster_label, *names] if names else [cluster_label]
+        elif self._pg_logical_all_databases_enabled():
+            cluster_label = self._pg_cluster_option_label()
+            values = [cluster_label, *names] if names else [cluster_label]
         else:
+            cluster_label = ""
             values = names or [SELECT_DATABASE_LABEL]
         self.database.configure(values=values)
+        # Preserve cluster selection across refreshes (new or legacy label).
+        if current in _PG_CLUSTER_LABELS and cluster_label and cluster_label in values:
+            self.database.set(cluster_label)
+            self._sync_pg_all_databases_method()
+            self._update_command_preview()
+            return
         if current and current not in _IGNORED_DATABASE_VALUES and current in values:
             self.database.set(current)
+            self._sync_pg_all_databases_method()
+            self._update_command_preview()
             return
         connected = (self.connection.database or "").strip() if self.connection else ""
         if connected and connected in values:
@@ -2258,9 +2723,32 @@ class BackupView(BaseView):
             self.database.set(ALL_DATABASES_LABEL)
         elif names:
             self.database.set(names[0])
+        elif cluster_label and cluster_label in values:
+            self.database.set(cluster_label)
         else:
             self.database.set(SELECT_DATABASE_LABEL)
+        self._sync_pg_all_databases_method()
         self._update_command_preview()
+
+    def _sync_pg_all_databases_method(self) -> None:
+        """Keep Command in sync: Entire PostgreSQL Cluster → pg_dumpall, else pg_dump."""
+        if not self._pg_logical_all_databases_enabled() or not hasattr(self, "method"):
+            return
+        methods = backup_methods_for(DatabaseType.POSTGRESQL, BackupCategory.LOGICAL)
+        labels = [method_label(method) for method in methods]
+        if not labels:
+            return
+        current = self.method.get()
+        dumpall = method_label(BackupMethod.PG_DUMPALL)
+        dump = method_label(BackupMethod.PG_DUMP)
+        if self._wants_all_postgresql_databases():
+            if dumpall in labels and current != dumpall:
+                self.method.set(dumpall)
+            self._sync_form_state()
+            return
+        if current in {dumpall, BackupMethod.PG_DUMPALL.value} and dump in labels:
+            self.method.set(dump)
+            self._sync_form_state()
 
     def _backup_database_name(self) -> str | None:
         value = self.database.get().strip()
@@ -2334,12 +2822,12 @@ class BackupView(BaseView):
         msg = ctk.CTkLabel(
             self.collections_list,
             text=text,
-            font=ctk.CTkFont(size=12),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_secondary"),
             anchor="w",
             justify="left",
         )
-        msg.pack(fill="x", padx=10, pady=10)
+        msg.pack(fill="x", padx=8, pady=8)
         self._collection_rows.append(msg)
 
     def _select_collection(self, name: str | None) -> None:
@@ -2365,37 +2853,43 @@ class BackupView(BaseView):
             is_all_option = name == ""
             selected = (active is None and is_all_option) or (bool(active) and name == active)
             if selected:
-                row.configure(fg_color=self.theme.c("primary_muted"), border_color=self.theme.c("primary"))
+                row.configure(
+                    fg_color=self.theme.c("row_selected"),
+                    border_color=self.theme.c("border_nav_selected"),
+                )
                 if marker is not None:
                     marker.configure(text="●", text_color=self.theme.c("primary"))
             else:
-                row.configure(fg_color=self.theme.c("bg_card"), border_color=self.theme.c("border_subtle"))
+                row.configure(
+                    fg_color=self.theme.c("surface"),
+                    border_color=self.theme.c("border"),
+                )
                 if marker is not None:
-                    marker.configure(text="○", text_color=self.theme.c("text_muted"))
+                    marker.configure(text="○", text_color=self.theme.c("text_secondary"))
 
     def _make_collection_row(self, *, key: str, title: str, subtitle: str = "") -> ctk.CTkFrame:
         """Selectable collection row — click anywhere to choose for single-collection backup."""
         row = ctk.CTkFrame(
             self.collections_list,
-            fg_color=self.theme.c("bg_card"),
-            corner_radius=8,
+            fg_color=self.theme.c("surface"),
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border_subtle"),
-            height=40,
+            border_color=self.theme.c("border"),
+            height=28,
         )
-        row.pack(fill="x", padx=6, pady=2)
+        row.pack(fill="x", padx=0, pady=0)
         row.pack_propagate(False)
         row._collection_name = key  # type: ignore[attr-defined]
 
         inner = ctk.CTkFrame(row, fg_color="transparent")
-        inner.pack(fill="both", expand=True, padx=12, pady=0)
+        inner.pack(fill="both", expand=True, padx=8, pady=0)
 
         marker = ctk.CTkLabel(
             inner,
             text="○",
             width=18,
-            font=ctk.CTkFont(size=14),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_secondary"),
         )
         marker.pack(side="left")
         row._marker = marker  # type: ignore[attr-defined]
@@ -2403,7 +2897,7 @@ class BackupView(BaseView):
         title_lbl = ctk.CTkLabel(
             inner,
             text=title,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=self.theme.font(9),
             text_color=self.theme.c("text_primary"),
             anchor="w",
         )
@@ -2414,8 +2908,8 @@ class BackupView(BaseView):
             meta = ctk.CTkLabel(
                 inner,
                 text=subtitle,
-                font=ctk.CTkFont(size=12),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(8),
+                text_color=self.theme.c("text_secondary"),
                 width=110,
                 anchor="e",
             )
@@ -2504,6 +2998,7 @@ class BackupView(BaseView):
 
     def _sync_destination_fields(self) -> None:
         is_mongo = self._is_mongodb_session()
+        is_mssql = self._is_mssql_session()
         has_db = bool(self._backup_database_name())
         dest = self._selected_destination()
         ssh_on = self._ssh_available()
@@ -2514,32 +3009,73 @@ class BackupView(BaseView):
             self._reset_other_ssh_state()
 
         self.destination_frame.grid()
-        self.destination_seg.configure(state="normal")
-
         self.output_frame.grid_remove()
         self.remote_frame.grid_remove()
         self.other_frame.grid_remove()
 
-        if dest == "Local Server":
+        # Native SQL Server backups are written by the engine itself; Linux SSH destinations do not apply.
+        if is_mssql:
+            if dest != "Local Server":
+                self.destination_seg.set("Local Server")
+                dest = "Local Server"
+            self.destination_seg.configure(state="disabled")
             self.output_frame.grid(row=10, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
             self.destination_hint.configure(
-                text="Save the backup on this PC (Local Server)."
+                text="SQL Server writes the .bak / .trn file on the SQL Server machine (not over SSH)."
             )
-        elif dest == "Linux Server":
-            self.remote_frame.grid(row=12, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
-            if ssh_on:
-                self.destination_hint.configure(
-                    text="Backup on the Linux server linked to this connection (SSH required)."
+            if hasattr(self, "output_label"):
+                self.output_label.configure(text="Backup path")
+            if hasattr(self, "backup_path_hint"):
+                self.backup_path_hint.configure(
+                    text=(
+                        "Path on the SQL Server machine. Leave empty for the server default folder, "
+                        "or click Folder / File to browse that server after you are connected."
+                    )
                 )
-            else:
-                self.destination_hint.configure(
-                    text="Enable SSH on the connection to back up on the linked Linux Server."
+            if hasattr(self, "output_dir_entry"):
+                self.output_dir_entry.configure(
+                    placeholder_text="Server path, e.g. C:\\Backup\\ProdDB.bak — or leave empty for default folder"
                 )
+            self.output_file_btn.configure(state="normal")
+            self.output_folder_btn.configure(state="normal")
         else:
-            self.other_frame.grid(row=13, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
-            self.destination_hint.configure(
-                text="Backup on a Remote Linux Server — enter SSH details below."
-            )
+            self.destination_seg.configure(state="normal")
+            if hasattr(self, "output_label"):
+                self.output_label.configure(text="Local backup path")
+            if hasattr(self, "backup_path_hint"):
+                self.backup_path_hint.configure(
+                    text=(
+                        "Pick a file or folder on this PC where the backup will be saved. "
+                        "No default path — select it manually each time."
+                    )
+                )
+            if hasattr(self, "output_dir_entry"):
+                self.output_dir_entry.configure(
+                    placeholder_text="File or folder path — type or browse any backup location"
+                )
+            self.output_file_btn.configure(state="normal")
+            self.output_folder_btn.configure(state="normal")
+
+            if dest == "Local Server":
+                self.output_frame.grid(row=10, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+                self.destination_hint.configure(
+                    text="Save the backup on this PC (Local Server)."
+                )
+            elif dest == "Linux Server":
+                self.remote_frame.grid(row=12, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+                if ssh_on:
+                    self.destination_hint.configure(
+                        text="Backup on the Linux server linked to this connection (SSH required)."
+                    )
+                else:
+                    self.destination_hint.configure(
+                        text="Enable SSH on the connection to back up on the linked Linux Server."
+                    )
+            else:
+                self.other_frame.grid(row=13, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+                self.destination_hint.configure(
+                    text="Backup on a Remote Linux Server — enter SSH details below."
+                )
 
         self._update_ssh_status_label()
         self._update_backup_size_note()
@@ -2607,13 +3143,16 @@ class BackupView(BaseView):
     def _sync_form_state(self) -> None:
         method_value = self._selected_method_value()
         physical = self._category == BackupCategory.PHYSICAL
+        # Keep Database enabled for PostgreSQL logical so the user can switch
+        # between Single Database (pg_dump) and Entire PostgreSQL Cluster (pg_dumpall).
         cluster_wide = method_value in (
-            BackupMethod.PG_DUMPALL.value,
             BackupMethod.PG_BASEBACKUP.value,
             BackupMethod.MYSQL_PHYSICAL.value,
         )
-
-        if cluster_wide or physical:
+        # Native SQL Server BACKUP DATABASE targets one user-selected database.
+        if self._is_mssql_session() or self._pg_logical_all_databases_enabled():
+            self.database.configure(state="normal")
+        elif cluster_wide or physical:
             self.database.configure(state="disabled")
         else:
             self.database.configure(state="normal")
@@ -2621,6 +3160,8 @@ class BackupView(BaseView):
         self._sync_format_visibility()
 
     def _selected_method_value(self) -> str:
+        if self._wants_all_postgresql_databases():
+            return BackupMethod.PG_DUMPALL.value
         label = self.method.get()
         for method in BackupMethod:
             if method_label(method) == label or method.value == label:
@@ -2648,12 +3189,20 @@ class BackupView(BaseView):
 
         if source == BackupSourceType.CONNECTED_SERVER:
             remote_dir = self.remote_dir_entry.get().strip()
-            if self._remote_browser:
-                browser_path = self._remote_browser.get_selected_path().strip()
-                if browser_path and not remote_dir:
-                    remote_dir = browser_path
+            if not remote_dir and self._remote_browser:
+                remote_dir = self._remote_browser.get_selected_path().strip()
             if not remote_dir:
-                remote_dir = (self._remote_output_dir or "/mnt/backup").strip() or "/mnt/backup"
+                remote_dir = (self._remote_output_dir or "").strip()
+            remote_dir = self._sanitize_remote_backup_dir(remote_dir)
+            if not remote_dir:
+                raise ValueError(
+                    "Choose a Server path folder where the backup should be written "
+                    "(type a path, or browse and click Select folder)."
+                )
+            # Keep the field and saved preference in sync with what will be used.
+            self.remote_dir_entry.delete(0, "end")
+            self.remote_dir_entry.insert(0, remote_dir)
+            self._remote_output_dir = remote_dir
             if not self._ssh_options():
                 raise ValueError(
                     "Linux Server backup requires SSH on the connection. "
@@ -2676,12 +3225,21 @@ class BackupView(BaseView):
                     "Remote Linux Server backup requires SSH host, username, and password."
                 )
             remote_dir = self.other_dir_entry.get().strip()
-            if self._other_browser:
-                browser_path = self._other_browser.get_selected_path().strip()
-                if browser_path and not remote_dir:
-                    remote_dir = browser_path
+            if not remote_dir and self._other_browser:
+                remote_dir = self._other_browser.get_selected_path().strip()
             if not remote_dir:
-                remote_dir = (self._remote_output_dir or "/mnt/backup").strip() or "/mnt/backup"
+                remote_dir = (self._remote_output_dir or "").strip()
+            remote_dir = self._sanitize_remote_backup_dir(remote_dir)
+            if not remote_dir:
+                raise ValueError(
+                    "Choose a Server path folder where the backup should be written "
+                    "(type a path, or browse and click Select folder)."
+                )
+            self.other_dir_entry.delete(0, "end")
+            self.other_dir_entry.insert(0, remote_dir)
+            self._remote_output_dir = remote_dir
+            if self._cached_other_ssh:
+                self._cached_other_ssh["remote_backup_dir"] = remote_dir
 
         pg_scope = self._selected_pg_scope() if self._show_pg_scope() else None
         pg_scope_targets = self._parse_pg_scope_targets() if pg_scope else []
@@ -2710,14 +3268,29 @@ class BackupView(BaseView):
             and not db_name
         ):
             raise ValueError("Select a MySQL database to back up.")
+        if (
+            self._active_db_type() == DatabaseType.POSTGRESQL
+            and method_value == BackupMethod.PG_DUMP.value
+            and not db_name
+        ):
+            raise ValueError("Select a PostgreSQL database to back up.")
 
-        if not remote and not (output_path or local_dir):
+        is_mssql = self._is_mssql_session()
+        if is_mssql and not db_name:
+            raise ValueError("Select the SQL Server database to back up.")
+        if not remote and not (output_path or local_dir) and not is_mssql:
             raise ValueError("Choose a Local Server backup path (file or folder) for the backup.")
+        if is_mssql and remote:
+            raise ValueError(
+                "SQL Server native backups are written by the engine on the SQL Server machine. "
+                "Use the Backup path field (or leave it empty for the server default folder)."
+            )
 
         return BackupRequest(
             profile=self.get_active_profile(),
             db_type=self._active_db_type(),
             method=BackupMethod(method_value),
+            backup_mode=self._selected_mssql_mode() if is_mssql else BackupMode.FULL,
             database=db_name,
             compress=False,
             output_path=output_path if not remote else None,
@@ -2741,14 +3314,33 @@ class BackupView(BaseView):
             ),
             collection=self._selected_collection() if db_name and self._is_mongodb_session() else None,
             gzip_archive=bool(self.gzip_var.get()) if self._is_mongodb_session() else False,
-            pg_dump_format=self._selected_pg_dump_format(),
-            pg_file_extension=self._selected_pg_file_extension(),
-            pg_backup_scope=pg_scope,
+            # Remote-on-server PostgreSQL backups are always Plain SQL so cat works.
+            pg_dump_format=(
+                PgDumpFormat.PLAIN
+                if remote and self._active_db_type() == DatabaseType.POSTGRESQL
+                else self._selected_pg_dump_format()
+            ),
+            pg_file_extension=(
+                "sql"
+                if remote and self._active_db_type() == DatabaseType.POSTGRESQL
+                else self._selected_pg_file_extension()
+            ),
+            # Plain SQL always uses native pg_dump COPY ... FROM stdin (no UI toggle).
+            pg_data_export_method=None,
+            pg_backup_scope=(
+                None
+                if method_value == BackupMethod.PG_DUMPALL.value
+                else pg_scope
+            ),
             pg_scope_targets=pg_scope_targets,
             pg_advanced_args=pg_advanced_args,
             mysql_dump_format=self._selected_mysql_dump_format(),
             mysql_backup_scope=mysql_scope,
             mysql_scope_targets=mysql_scope_targets,
+            mssql_compression=bool(self.mssql_compress_var.get()) if is_mssql else False,
+            mssql_checksum=bool(self.mssql_checksum_var.get()) if is_mssql else True,
+            mssql_verify=bool(self.mssql_verify_var.get()) if is_mssql else True,
+            mssql_copy_only=bool(self.mssql_copy_only_var.get()) if is_mssql else False,
         )
 
     def _update_command_preview(self) -> None:
@@ -2845,7 +3437,13 @@ class BackupView(BaseView):
 
                 def show_success(path: str = result.output_path) -> None:
                     self.results.delete("1.0", "end")
-                    if request.use_remote_exec:
+                    if request.db_type == DatabaseType.MSSQL:
+                        self.results.insert(
+                            "end",
+                            f"[{category}] Success — SQL Server wrote the backup on the server machine:\n{path}\n\n"
+                            "The path is on the SQL Server host. Use List Backups for recent msdb history.\n",
+                        )
+                    elif request.use_remote_exec:
                         self.results.insert(
                             "end",
                             f"[{category}] Success — backup saved on Linux server:\n{path}\n\n"
@@ -2884,6 +3482,9 @@ class BackupView(BaseView):
         threading.Thread(target=task, daemon=True).start()
 
     def _list_backups(self) -> None:
+        if self._is_mssql_session():
+            self._list_mssql_backups()
+            return
         list_remote = self._is_remote_backup()
         local_dir = self.output_dir_entry.get().strip() or self._local_output_dir
         if self._is_other_server_backup():
@@ -2931,6 +3532,58 @@ class BackupView(BaseView):
             self.results.insert(
                 "end", f"{b['name']}  —  {size_text}\n  {b['path']}\n\n"
             )
+
+    def _list_mssql_backups(self) -> None:
+        """Show recent disk backups recorded in msdb for the selected SQL Server database."""
+        self.results.delete("1.0", "end")
+        self.results.insert("end", "Loading SQL Server backup history from msdb...\n")
+        database = self._backup_database_name()
+        profile = self.get_active_profile()
+
+        def task() -> None:
+            try:
+                rows = self.service.list_mssql_backups(profile, database=database, limit=40)
+            except Exception as exc:
+                message = str(exc)
+
+                def show_error(msg: str = message) -> None:
+                    self.results.delete("1.0", "end")
+                    self.results.insert("end", f"Error reading SQL Server backup history:\n{msg}\n")
+
+                self.after(0, show_error)
+                return
+
+            def show(rows_local: list[dict] = rows) -> None:
+                self.results.delete("1.0", "end")
+                title = f"Recent SQL Server backups in msdb"
+                if database:
+                    title += f" for {database}"
+                self.results.insert("end", f"{title}:\n\n")
+                if not rows_local:
+                    self.results.insert("end", "No disk backups recorded yet for this database.\n")
+                    return
+                for row in rows_local:
+                    kind = row.get("type") or "Backup"
+                    when = row.get("created_at") or ""
+                    path = row.get("path") or ""
+                    name = row.get("database") or database or ""
+                    file_name = row.get("name") or path
+                    size = int(row.get("size_bytes") or 0)
+                    if size >= 1024 * 1024:
+                        size_text = f"{size / (1024 * 1024):.1f} MB"
+                    elif size > 0:
+                        size_text = f"{size:,} bytes"
+                    else:
+                        size_text = "size unknown"
+                    self.results.insert(
+                        "end",
+                        f"{kind}  —  {name}  —  {file_name}  —  {size_text}\n"
+                        f"  finished: {when}\n  {path}\n\n",
+                    )
+
+            self.after(0, show)
+
+        threading.Thread(target=task, daemon=True).start()
 
 
 def _format_byte_size(size_bytes: int) -> str:

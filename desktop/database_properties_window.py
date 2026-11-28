@@ -946,10 +946,48 @@ class DatabasePropertiesWindow(ctk.CTkToplevel):
         self._set_status("Connection test succeeded" if ok else "Connection test failed")
         self._refresh_general()
         self._refresh_connection_tab()
+        try:
+            from desktop.overlay import alert
+
+            detail = (message or "").strip() or (
+                "Connected successfully." if ok else "The server did not accept the connection."
+            )
+            if ok:
+                alert(
+                    self,
+                    self.theme,
+                    title="Connected to the server successfully",
+                    message=(
+                        f"Connected to '{self.server.name}'.\n"
+                        f"Host: {self.server.host}:{self.server.port}\n\n"
+                        f"{detail}"
+                    ),
+                    height=300,
+                    success=True,
+                )
+            else:
+                alert(
+                    self,
+                    self.theme,
+                    title="Server is not connecting",
+                    message=(
+                        f"Connection to '{self.server.name}' failed.\n"
+                        f"Host: {self.server.host}:{self.server.port}\n\n"
+                        f"{detail}"
+                    ),
+                    height=340,
+                )
+        except Exception:
+            pass
 
     def _on_disconnect(self) -> None:
         if self._session_connection() is None:
             return
+        # Parent (classic workspace) shows the white disconnect popup when wired.
+        parent_handles_alert = callable(self.on_disconnect)
+        name = (self.server.name if self.server else "") or "server"
+        host = str(getattr(self.server, "host", "") or "") if self.server else ""
+        port = str(getattr(self.server, "port", "") or "") if self.server else ""
         if self.on_disconnect:
             self.on_disconnect()
         self._active = None
@@ -958,6 +996,26 @@ class DatabasePropertiesWindow(ctk.CTkToplevel):
         )
         self.refresh_all()
         self._set_status("Disconnected")
+        if parent_handles_alert:
+            return
+        try:
+            from desktop.overlay import alert
+
+            endpoint = f"{host}:{port}" if host else ""
+            message = f"Disconnected from '{name}'."
+            if endpoint:
+                message += f"\nHost: {endpoint}"
+            message += "\n\nThe active session has been closed successfully."
+            alert(
+                self,
+                self.theme,
+                title="Disconnected from the server successfully",
+                message=message,
+                height=280,
+                disconnect=True,
+            )
+        except Exception:
+            pass
 
     def _goto(self, key: str) -> None:
         if self.on_navigate:

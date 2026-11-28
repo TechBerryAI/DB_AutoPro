@@ -74,14 +74,20 @@ def test_validate_backup_mode_rejects_unsupported(backup_service):
         backup_service._validate_backup_mode(request)
 
 
-def test_mssql_differential_requires_full_backup(backup_service, tmp_path):
+def test_mssql_differential_requires_full_backup(backup_service):
+    from backend.connectors.base import ConnectionInfo
+    from tests.test_mssql_native import FakeServer
+
     request = BackupRequest(
         db_type=DatabaseType.MSSQL,
         method=BackupMethod.MSSQL_BACKUP,
         backup_mode=BackupMode.DIFFERENTIAL,
-        database="testdb",
+        database="ProdDB",
     )
-    output = tmp_path / "mssql_testdb_differential_20260101.bak"
-    with patch("backend.services.backup_service.get_connector"):
-        with pytest.raises(BackupError, match="Full backup first"):
-            backup_service._backup_mssql(request, output, None)
+    server = FakeServer(databases={"ProdDB": {"state": "ONLINE", "recovery": "FULL", "base_lsn": None}})
+    info = ConnectionInfo(host="localhost", port=1433, database="ProdDB", username="sa", password="x")
+    with patch("backend.services.backup_service.resolve_connection", return_value=info), patch(
+        "backend.services.mssql_native.default_server_factory", lambda i, d="master": server
+    ):
+        with pytest.raises(BackupError, match="Full backup"):
+            backup_service.create_backup(request)

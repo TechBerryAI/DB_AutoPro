@@ -8,7 +8,6 @@ import customtkinter as ctk
 
 from desktop.connection import ConnectionResult
 from desktop.connection_panel import ConnectionPanel
-from desktop.ops_widgets import page_header
 from desktop.theme import ThemeManager
 from desktop.views.base_view import BaseView
 
@@ -41,17 +40,10 @@ class ServersView(BaseView):
         self._build_ui()
 
     def _build_ui(self) -> None:
+        # Windows 11 Control Panel–style page (UI chrome only; backends unchanged).
+        self.configure(fg_color="#FFFFFF")
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
-
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 0))
-        page_header(
-            header,
-            self.theme,
-            "Servers",
-            subtitle="Connect to database targets and manage saved server profiles.",
-        )
+        self.grid_rowconfigure(0, weight=1)
 
         self._panel = ConnectionPanel(
             self,
@@ -61,7 +53,7 @@ class ServersView(BaseView):
             on_saved_servers_changed=self.saved_servers_changed_callback,
             log_callback=self.log,
         )
-        self._panel.grid(row=1, column=0, sticky="nsew")
+        self._panel.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
 
         if self._pending_new_connection:
             self._pending_new_connection = False
@@ -100,10 +92,14 @@ class ServersView(BaseView):
         if self._panel:
             self._panel.update_session(self.connection)
 
-    def _on_connected(self, connection: ConnectionResult) -> None:
+    def _on_connected(self, connection: ConnectionResult) -> bool:
+        established = True
         if self.establish_callback:
-            self.establish_callback(connection)
+            result = self.establish_callback(connection)
+            if result is False:
+                established = False
         self._update_session()
+        return established
 
     def _disconnect(self) -> None:
         if self.disconnect_callback:
@@ -118,5 +114,6 @@ class ServersView(BaseView):
 
     def apply_theme(self, theme: ThemeManager) -> None:
         self.theme = theme
+        self.configure(fg_color="#FFFFFF")
         if self._panel:
             self._panel.apply_theme(theme)

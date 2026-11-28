@@ -39,7 +39,7 @@ class MySQLConnector(BaseConnector):
                 "port": self.config.port,
                 "user": self.config.username,
                 "password": self.config.password,
-                "connection_timeout": opts.get("connect_timeout", 5),
+                "connection_timeout": opts.get("connect_timeout", 30),
             }
             # Omit database for server-level ops (SHOW DATABASES / SCHEMATA).
             if self.config.database:
@@ -47,7 +47,17 @@ class MySQLConnector(BaseConnector):
             # SSH already encrypts; many LAN MySQL builds have no TLS certs.
             if opts.get("ssh_enabled"):
                 kwargs["ssl_disabled"] = True
-            return mysql.connector.connect(**kwargs)
+            # Optional client I/O timeouts (supported on recent mysql-connector builds).
+            for key, default in (("read_timeout", 3600), ("write_timeout", 3600)):
+                value = opts.get(key, default)
+                if value is not None:
+                    kwargs[key] = int(value)
+            try:
+                return mysql.connector.connect(**kwargs)
+            except TypeError:
+                kwargs.pop("read_timeout", None)
+                kwargs.pop("write_timeout", None)
+                return mysql.connector.connect(**kwargs)
         except ImportError as exc:
             raise ConnectorError("mysql-connector-python not installed") from exc
         except Exception as exc:
@@ -106,6 +116,9 @@ class MySQLConnector(BaseConnector):
         connection = self._connect()
         try:
             connection.autocommit = False
+            from backend.services.mysql_out_migration.source import prepare_mysql_source_session
+
+            prepare_mysql_source_session(connection)
         except Exception:
             connection.close()
             raise

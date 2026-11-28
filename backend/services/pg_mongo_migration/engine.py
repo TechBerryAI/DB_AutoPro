@@ -41,7 +41,10 @@ def run_pg_mongo_migration(
     cancel: threading.Event,
     migration_id: str,
     on_progress=None,
+    source_label: str = "PostgreSQL",
+    document_builder=None,
 ) -> MongoMigrationRun:
+    """Copy specs into MongoDB. ``document_builder(spec, row)`` overrides PostgreSQL row conversion."""
     outcomes: list[Outcome] = []
     committed: list[str] = []
     total = len(specs)
@@ -67,7 +70,10 @@ def run_pg_mongo_migration(
                     if cancel.is_set():
                         outcomes.append(Outcome(spec.name, "rolled_back", "Cancellation stopped this collection. Earlier collections were not rolled back."))
                         return _finish("Cancelled", "Cancellation stopped the open MongoDB insert. Earlier collections were not rolled back.", outcomes, migration_id)
-                    documents = [row_document(spec.columns, row, spec.primary_key) for row in batch]
+                    if document_builder is None:
+                        documents = [row_document(spec.columns, row, spec.primary_key) for row in batch]
+                    else:
+                        documents = [document_builder(spec, row) for row in batch]
                     if documents:
                         target.insert_many(spec.name, documents)
                         inserted += len(documents)
@@ -97,10 +103,26 @@ def run_pg_mongo_migration(
             mismatched.append(spec.name)
     if mismatched:
         return _finish("Verification failed", "Document counts do not match for: " + ", ".join(mismatched) + ".", outcomes, migration_id)
+    copied = [item for item in outcomes if item.action == "data_copied"]
+    skipped_only = bool(outcomes) and all(item.action == "skipped" for item in outcomes)
+    if skipped_only:
+        return _finish(
+            "Completed with warnings",
+            "No documents were written to MongoDB. Every collection already existed and was "
+            "skipped (Conflicts = Skip existing). Choose Replace existing tables and confirm, "
+            "or use a new Destination copy name, then run again. Review skipped MongoDB collections.",
+            outcomes,
+            migration_id,
+        )
     status = "Completed with warnings" if any(item.action in {"skipped", "dropped"} for item in outcomes) else "Completed and verified"
-    summary = "MongoDB document counts match the PostgreSQL source." if status == "Completed and verified" else "The MongoDB migration finished with collections skipped or replaced."
+    summary = f"MongoDB document counts match the {source_label} source." if status == "Completed and verified" else "The MongoDB migration finished with collections skipped or replaced."
     if scope == SCOPE_SCHEMA and status == "Completed and verified":
         summary = "MongoDB collections were created. No documents were copied."
+    elif status == "Completed and verified" and copied:
+        summary = (
+            f"MongoDB document counts match the {source_label} source. "
+            f"Wrote {len(copied)} collection(s)."
+        )
     return _finish(status, summary, outcomes, migration_id)
 
 
