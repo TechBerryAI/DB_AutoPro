@@ -8,7 +8,7 @@ import customtkinter as ctk
 
 from desktop.execution_log import ExecutionLogPanel, ExecutionLogStore
 from desktop.theme import ThemeManager
-from desktop.ops_widgets import page_header
+from desktop.win_widgets import win_page_header
 from desktop.views.base_view import BaseView
 
 
@@ -36,17 +36,18 @@ class LogsView(BaseView):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 8))
-        page_header(
+        self.configure(fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+        header = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        header.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
+        win_page_header(
             header,
             self.theme,
             "Execution Log",
             subtitle="Application activity, navigation, and operation messages",
-        )
+        ).pack(anchor="w")
 
         self._panel = ExecutionLogPanel(self, self.theme, store=log_store)
-        self._panel.grid(row=1, column=0, sticky="nsew", padx=24, pady=(0, 16))
+        self._panel.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
 
         if self._register_log_panel:
             self._register_log_panel(self._panel)

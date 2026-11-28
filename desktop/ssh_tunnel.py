@@ -161,7 +161,13 @@ class ParamikoTunnel:
                 raise RuntimeError(
                     _ssh_unreachable_message(ssh_host, ssh_port, "timed out")
                 ) from exc
-            raise RuntimeError(f"SSH connection failed: {detail}") from exc
+            from backend.services.ssh_client import format_ssh_connect_error
+
+            raise RuntimeError(
+                format_ssh_connect_error(
+                    ssh_host, ssh_port, ssh_username, exc
+                )
+            ) from exc
 
         self._transport = self._client.get_transport()
         if self._transport is None:

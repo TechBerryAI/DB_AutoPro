@@ -25,7 +25,7 @@ from desktop.ops_widgets import (
     empty_state,
 )
 from desktop.status_footer import format_footer_version
-from desktop.theme import CONTENT_BOTTOM_INSET, ThemeManager
+from desktop.theme import CONTENT_BOTTOM_INSET, ThemeManager, themed_scrollable_frame
 from desktop.views.base_view import BaseView
 
 _ENGINE_COLORS = {
@@ -240,13 +240,9 @@ class DashboardView(BaseView):
         self.grid_rowconfigure(0, weight=1)
 
         # Single vertical scroll host — avoid nested scrollables that clip content.
-        scroll = ctk.CTkScrollableFrame(
-            self,
-            fg_color="transparent",
-            scrollbar_button_color=self.theme.c("bg_elevated"),
-            scrollbar_button_hover_color=self.theme.c("primary"),
-        )
-        scroll.grid(row=0, column=0, sticky="nsew", padx=20, pady=(10, 0))
+        self.configure(fg_color=self.theme.c("bg_dialog"))
+        scroll = themed_scrollable_frame(self, self.theme, fg_color=self.theme.c("bg_dialog"))
+        scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 0))
         scroll.grid_columnconfigure(0, weight=1)
         self._scroll = scroll
         self._build_command_center(scroll)
@@ -269,7 +265,7 @@ class DashboardView(BaseView):
     def _build_kpi_row(self, scroll: ctk.CTkScrollableFrame) -> None:
         """Mockup: 4 equal KPIs on top, 2 wider cards below."""
         grid = ctk.CTkFrame(scroll, fg_color="transparent")
-        grid.pack(fill="x", pady=(0, 10))
+        grid.pack(fill="x", pady=(0, 8))
         for col in range(4):
             grid.grid_columnconfigure(col, weight=1, uniform="kpi4")
 
@@ -323,28 +319,28 @@ class DashboardView(BaseView):
         shell = ctk.CTkFrame(
             parent,
             fg_color=self.theme.c("surface"),
-            corner_radius=10,
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border"),
+            border_color=self.theme.c("border_group"),
         )
-        shell.pack(fill="x", pady=(0, 10))
+        shell.pack(fill="x", pady=(0, 8))
         content = ctk.CTkFrame(shell, fg_color="transparent")
-        content.pack(fill="both", expand=True, padx=14, pady=12)
+        content.pack(fill="both", expand=True, padx=10, pady=8)
 
         header = ctk.CTkFrame(content, fg_color="transparent")
         header.pack(fill="x", pady=(0, 4))
         ctk.CTkLabel(
             header,
             text="Database Infrastructure",
-            font=font(self.theme, 13, weight="bold"),
-            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(10, weight="bold"),
+            text_color=self.theme.c("text_heading"),
             anchor="w",
         ).pack(side="left")
         view_all = ctk.CTkLabel(
             header,
-            text="View all →",
-            font=font(self.theme, 10),
-            text_color=self.theme.c("primary"),
+            text="View all",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_link"),
             cursor="hand2",
         )
         view_all.pack(side="right")
@@ -353,11 +349,11 @@ class DashboardView(BaseView):
         self._infra_summary_lbl = ctk.CTkLabel(
             content,
             text="",
-            font=font(self.theme, 10),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_secondary"),
             anchor="w",
         )
-        self._infra_summary_lbl.pack(fill="x", pady=(0, 8))
+        self._infra_summary_lbl.pack(fill="x", pady=(0, 6))
 
         grid = ctk.CTkFrame(content, fg_color="transparent")
         grid.pack(fill="both", expand=True)
@@ -373,7 +369,14 @@ class DashboardView(BaseView):
         right = ctk.CTkFrame(grid, fg_color="transparent")
         right.grid(row=0, column=2, sticky="nsew", padx=(4, 0))
 
-        cols = ctk.CTkFrame(left, fg_color=self.theme.c("bg_elevated"), corner_radius=6, height=28)
+        cols = ctk.CTkFrame(
+            left,
+            fg_color=self.theme.c("bg_elevated"),
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_group"),
+            height=24,
+        )
         cols.pack(fill="x", pady=(0, 4))
         cols.pack_propagate(False)
         for text, width in (
@@ -391,8 +394,8 @@ class DashboardView(BaseView):
                 text=text,
                 width=width,
                 anchor="w",
-                font=font(self.theme, 9, weight="bold"),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(8, weight="bold"),
+                text_color=self.theme.c("text_secondary"),
             ).pack(side="left", padx=(6 if text == "#" else 3, 0))
 
         self._db_health_rows = ctk.CTkFrame(left, fg_color="transparent")
@@ -402,32 +405,32 @@ class DashboardView(BaseView):
         # Active connection card (mockup right rail)
         panel = ctk.CTkFrame(
             right,
-            fg_color=self.theme.c("bg_elevated"),
-            corner_radius=10,
+            fg_color=self.theme.c("bg_dialog"),
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border"),
+            border_color=self.theme.c("border_group"),
         )
         panel.pack(fill="both", expand=True, anchor="n")
         inner = ctk.CTkFrame(panel, fg_color="transparent")
-        inner.pack(fill="x", padx=14, pady=14)
+        inner.pack(fill="x", padx=10, pady=10)
 
         hdr = ctk.CTkFrame(inner, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 12))
+        hdr.pack(fill="x", pady=(0, 8))
         ctk.CTkLabel(
             hdr,
             text="Connection Status",
-            font=font(self.theme, 12, weight="bold"),
-            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(10, weight="bold"),
+            text_color=self.theme.c("text_heading"),
             anchor="w",
         ).pack(side="left")
         self._conn_status_health = ctk.CTkLabel(
             hdr,
             text="  OFFLINE  ",
-            font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
-            text_color="#5A6573",
-            fg_color="#EEF1F5",
-            corner_radius=10,
-            height=22,
+            font=self.theme.font(8, weight="bold"),
+            text_color=self.theme.c("text_secondary"),
+            fg_color=self.theme.c("bg_elevated"),
+            corner_radius=0,
+            height=20,
         )
         self._conn_status_health.pack(side="right")
         self._system_status_lbl = self._conn_status_health
@@ -436,12 +439,12 @@ class DashboardView(BaseView):
         self._conn_row_icons: list = []
         self._conn_active_name = None
         conn_icons = {
-            "active": ("database", "#0078D4"),
-            "engine": ("server", "#336791"),
-            "host": ("hard-drive", "#64748B"),
-            "version": ("circle-check", "#107C10"),
-            "uptime": ("activity", "#0078D4"),
-            "sessions": ("cpu", "#CA5010"),
+            "active": ("database", self.theme.c("primary")),
+            "engine": ("server", self.theme.c("text_secondary")),
+            "host": ("hard-drive", self.theme.c("text_secondary")),
+            "version": ("circle-check", self.theme.c("success")),
+            "uptime": ("activity", self.theme.c("primary")),
+            "sessions": ("cpu", self.theme.c("warning")),
         }
         for key, label in (
             ("active", "Active Connection"),
@@ -452,7 +455,7 @@ class DashboardView(BaseView):
             ("sessions", "Sessions"),
         ):
             block = ctk.CTkFrame(inner, fg_color="transparent")
-            block.pack(fill="x", pady=(0, 7))
+            block.pack(fill="x", pady=(0, 5))
             left = ctk.CTkFrame(block, fg_color="transparent")
             left.pack(side="left")
             icon_name, icon_color = conn_icons[key]
@@ -465,14 +468,14 @@ class DashboardView(BaseView):
             ctk.CTkLabel(
                 left,
                 text=label,
-                font=font(self.theme, 10),
+                font=self.theme.font(9),
                 text_color=self.theme.c("text_secondary"),
                 anchor="w",
             ).pack(side="left")
             val = ctk.CTkLabel(
                 block,
                 text="—",
-                font=font(self.theme, 11, weight="bold"),
+                font=self.theme.font(9, weight="bold"),
                 text_color=self.theme.c("text_primary"),
                 anchor="e",
             )
@@ -508,7 +511,7 @@ class DashboardView(BaseView):
         left = ctk.CTkFrame(
             row,
             fg_color=self.theme.c("surface"),
-            corner_radius=2,
+            corner_radius=0,
             border_width=1,
             border_color=self.theme.c("border"),
         )
@@ -567,7 +570,7 @@ class DashboardView(BaseView):
         right = ctk.CTkFrame(
             row,
             fg_color=self.theme.c("surface"),
-            corner_radius=2,
+            corner_radius=0,
             border_width=1,
             border_color=self.theme.c("border"),
         )
@@ -603,27 +606,27 @@ class DashboardView(BaseView):
         shell = ctk.CTkFrame(
             parent,
             fg_color=self.theme.c("surface"),
-            corner_radius=2,
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border"),
+            border_color=self.theme.c("border_group"),
         )
         shell.pack(fill="x", pady=(0, 8))
         content = ctk.CTkFrame(shell, fg_color="transparent")
-        content.pack(fill="x", padx=12, pady=10)
+        content.pack(fill="x", padx=10, pady=8)
         header = ctk.CTkFrame(content, fg_color="transparent")
-        header.pack(fill="x", pady=(0, 8))
+        header.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(
             header,
-            text="RECENT OPERATIONS",
-            font=font(self.theme, 11, weight="bold"),
-            text_color=self.theme.c("text_primary"),
+            text="Recent Operations",
+            font=self.theme.font(10, weight="bold"),
+            text_color=self.theme.c("text_heading"),
             anchor="w",
         ).pack(side="left")
         view_all = ctk.CTkLabel(
             header,
-            text="View all →",
-            font=font(self.theme, 12),
-            text_color=self.theme.c("primary"),
+            text="View all",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_link"),
             cursor="hand2",
         )
         view_all.pack(side="right")
@@ -685,7 +688,7 @@ class DashboardView(BaseView):
         alerts = bak_fail + restore_fail + connect_fail
 
         badge_bg = self.theme.c("bg_elevated")
-        badge_fg = self.theme.c("text_muted")
+        badge_fg = self.theme.c("text_secondary")
         badge_text = "  READY — Connect a database to begin.  "
         pulse_color = self.theme.c("text_muted")
         pulse_text = "● IDLE"
@@ -709,17 +712,17 @@ class DashboardView(BaseView):
             else:
                 badge_text, badge_fg, badge_bg = (
                     "  HEALTHY — System is running normally.  ",
-                    "#0B6A0B",
-                    "#DFF5E5",
+                    self.theme.c("success"),
+                    self.theme.c("success_muted"),
                 )
-                pulse_color, pulse_text = "#0B6A0B", "● LIVE"
+                pulse_color, pulse_text = self.theme.c("success"), "● LIVE"
         elif registered:
             badge_text, badge_fg, badge_bg = (
                 "  READY — Registered databases available.  ",
-                "#5A6573",
-                "#EEF1F5",
+                self.theme.c("text_secondary"),
+                self.theme.c("bg_elevated"),
             )
-            pulse_color, pulse_text = "#64748B", "● IDLE"
+            pulse_color, pulse_text = self.theme.c("text_secondary"), "● IDLE"
 
         if refs.get("headline"):
             refs["headline"].configure(text="Database Infrastructure Status")
@@ -739,20 +742,20 @@ class DashboardView(BaseView):
 
     def _status_pill(self, parent, text: str, tone: str) -> ctk.CTkLabel:
         palette = {
-            "success": ("#E6F4E6", "#0B6A0B"),
-            "warning": ("#FFF4CE", "#8A5700"),
-            "error": ("#FDE7E9", "#A4262C"),
-            "neutral": ("#EEF1F5", "#5A6573"),
+            "success": (self.theme.c("success_muted"), self.theme.c("success")),
+            "warning": (self.theme.c("warning_muted"), self.theme.c("warning")),
+            "error": (self.theme.c("error_muted"), self.theme.c("error")),
+            "neutral": (self.theme.c("bg_elevated"), self.theme.c("text_secondary")),
         }
         bg, fg = palette.get(tone, palette["neutral"])
         return ctk.CTkLabel(
             parent,
             text=f"  {text}  ",
-            font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
+            font=self.theme.font(8, weight="bold"),
             text_color=fg,
             fg_color=bg,
-            corner_radius=10,
-            height=20,
+            corner_radius=0,
+            height=18,
         )
 
     def _apply_system_overview(self) -> None:
@@ -829,14 +832,14 @@ class DashboardView(BaseView):
                 else:
                     self._system_status_lbl.configure(
                         text="  ONLINE  ",
-                        text_color="#0B6A0B",
-                        fg_color="#DFF5E5",
+                        text_color=self.theme.c("success"),
+                        fg_color=self.theme.c("success_muted"),
                     )
             else:
                 self._system_status_lbl.configure(
                     text="  OFFLINE  ",
-                    text_color="#5A6573",
-                    fg_color="#EEF1F5",
+                    text_color=self.theme.c("text_secondary"),
+                    fg_color=self.theme.c("bg_elevated"),
                 )
 
     def _apply_db_health_overview(self, metrics: dict, *, force: bool = False) -> None:
@@ -932,9 +935,9 @@ class DashboardView(BaseView):
             return
 
         for idx, (name, engine, host, status, tone, ver, sess) in enumerate(rows):
-            bg = "#F7F9FC" if idx % 2 else "#FFFFFF"
-            line = ctk.CTkFrame(self._db_health_rows, fg_color=bg, corner_radius=6, height=32)
-            line.pack(fill="x", pady=1)
+            bg = self.theme.c("bg_dialog") if idx % 2 else self.theme.c("surface")
+            line = ctk.CTkFrame(self._db_health_rows, fg_color=bg, corner_radius=0, height=28)
+            line.pack(fill="x", pady=0)
             line.pack_propagate(False)
             line.configure(cursor="hand2")
             line.bind("<Button-1>", lambda _e, n=name: self._open_database_properties(n))
@@ -945,7 +948,7 @@ class DashboardView(BaseView):
                     text=text,
                     width=width,
                     anchor="w",
-                    font=font(self.theme, 10, weight="bold" if bold else "normal"),
+                    font=self.theme.font(9, weight="bold" if bold else "normal"),
                     text_color=color,
                     cursor="hand2",
                 )
@@ -968,7 +971,7 @@ class DashboardView(BaseView):
                 name_wrap,
                 text=name,
                 anchor="w",
-                font=font(self.theme, 10, weight="bold"),
+                font=self.theme.font(9, weight="bold"),
                 text_color=self.theme.c("text_primary"),
                 cursor="hand2",
             )
@@ -979,8 +982,8 @@ class DashboardView(BaseView):
             eng_wrap = ctk.CTkFrame(line, fg_color="transparent", width=108, height=28)
             eng_wrap.pack(side="left", padx=3)
             eng_wrap.pack_propagate(False)
-            eng_inner = ctk.CTkFrame(eng_wrap, fg_color=eng_bg, corner_radius=8, height=22)
-            eng_inner.pack(anchor="w", pady=5)
+            eng_inner = ctk.CTkFrame(eng_wrap, fg_color=eng_bg, corner_radius=0, height=20)
+            eng_inner.pack(anchor="w", pady=4)
             try:
                 eng_ico = engine_icon_label(eng_inner, engine, size=12)
                 eng_ico.pack(side="left", padx=(6, 4), pady=3)
@@ -990,7 +993,7 @@ class DashboardView(BaseView):
             eng_pill = ctk.CTkLabel(
                 eng_inner,
                 text=engine,
-                font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
+                font=self.theme.font(8, weight="bold"),
                 text_color=eng_fg,
                 cursor="hand2",
             )
@@ -1014,7 +1017,7 @@ class DashboardView(BaseView):
             actions.pack(side="left", padx=(2, 4))
             for icon_name in ("settings", "download"):
                 try:
-                    img = lucide_ctk_image(icon_name, "#0078D4", size=13)
+                    img = lucide_ctk_image(icon_name, self.theme.c("primary"), size=13)
                     self._infra_action_icons.append(img)
                     act = ctk.CTkButton(
                         actions,
@@ -1022,9 +1025,9 @@ class DashboardView(BaseView):
                         image=img,
                         width=24,
                         height=22,
-                        corner_radius=5,
+                        corner_radius=0,
                         fg_color="transparent",
-                        hover_color="#DEECF9",
+                        hover_color=self.theme.c("primary_muted"),
                         command=lambda n=name: self._open_database_properties(n),
                     )
                     act.pack(side="left", padx=1)
@@ -1225,8 +1228,8 @@ class DashboardView(BaseView):
             ctk.CTkLabel(
                 self._activity_list,
                 text="No recent operations yet.",
-                font=font(self.theme, 12),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(9),
+                text_color=self.theme.c("text_secondary"),
                 anchor="w",
             ).pack(anchor="w")
             return
@@ -1243,7 +1246,7 @@ class DashboardView(BaseView):
             action = str(event.get("action", "event"))
             title = self._friendly_operation_title(action, status)
             row = ctk.CTkFrame(self._activity_list, fg_color="transparent")
-            row.pack(fill="x", pady=6)
+            row.pack(fill="x", pady=3)
             badge = lucide_icon_badge(
                 row,
                 "activity",
@@ -1251,23 +1254,23 @@ class DashboardView(BaseView):
                     "error" if tone == "error" else "primary"
                 ),
                 self.theme.c("bg_elevated"),
-                box=28,
-                icon_size=14,
-                radius=8,
+                box=24,
+                icon_size=13,
+                radius=0,
             )
             badge.pack(side="left")
             ctk.CTkLabel(
                 row,
                 text=title,
-                font=font(self.theme, 13),
+                font=self.theme.font(9),
                 text_color=self.theme.c("text_primary"),
                 anchor="w",
-            ).pack(side="left", padx=(10, 0), fill="x", expand=True)
+            ).pack(side="left", padx=(8, 0), fill="x", expand=True)
             link = ctk.CTkLabel(
                 row,
                 text="Activity log",
-                font=font(self.theme, 12),
-                text_color=self.theme.c("text_secondary"),
+                font=self.theme.font(9),
+                text_color=self.theme.c("text_link"),
                 cursor="hand2",
             )
             link.pack(side="right")

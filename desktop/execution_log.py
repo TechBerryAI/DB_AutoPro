@@ -81,9 +81,9 @@ class ExecutionLogPanel(ctk.CTkFrame):
         super().__init__(
             master,
             fg_color=self._panel_bg(theme),
-            corner_radius=theme.radius("lg"),
+            corner_radius=0,
             border_width=1,
-            border_color=theme.c("border"),
+            border_color=theme.c("border_group"),
             **kwargs,
         )
         self.theme = theme
@@ -98,7 +98,7 @@ class ExecutionLogPanel(ctk.CTkFrame):
 
     @staticmethod
     def _panel_bg(theme: ThemeManager) -> str:
-        return theme.c("terminal_bg") if not theme.is_light else theme.c("bg_card")
+        return theme.c("terminal_bg") if not theme.is_light else theme.c("bg_dialog")
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -109,27 +109,27 @@ class ExecutionLogPanel(ctk.CTkFrame):
         self._chip_inner = ctk.CTkFrame(
             self._chip_row,
             fg_color=self.theme.c("primary_muted"),
-            corner_radius=self.theme.radius("pill"),
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border"),
+            border_color=self.theme.c("border_nav_selected"),
         )
         self._chip_label = ctk.CTkLabel(
             self._chip_inner,
             text="",
-            font=font(self.theme, 11),
+            font=self.theme.font(9),
             text_color=self.theme.c("text_primary"),
         )
-        self._chip_label.pack(side="left", padx=(12, 4), pady=4)
+        self._chip_label.pack(side="left", padx=(8, 4), pady=2)
         clear_chip = ctk.CTkButton(
             self._chip_inner,
             text="✕",
-            width=28,
-            height=24,
-            corner_radius=12,
+            width=24,
+            height=22,
+            corner_radius=0,
             fg_color="transparent",
             hover_color=self.theme.c("bg_card_hover"),
             text_color=self.theme.c("text_secondary"),
-            font=font(self.theme, 12),
+            font=self.theme.font(9),
             cursor="hand2",
             command=self.clear_preset_filter,
         )
@@ -137,102 +137,60 @@ class ExecutionLogPanel(ctk.CTkFrame):
         self._chip_inner.pack(side="left")
 
         toolbar = ctk.CTkFrame(self, fg_color="transparent")
-        toolbar.grid(row=1, column=0, sticky="ew", padx=16, pady=(10, 6))
+        toolbar.grid(row=1, column=0, sticky="ew", padx=8, pady=(8, 6))
         toolbar.grid_columnconfigure(2, weight=1)
 
-        header = ctk.CTkFrame(toolbar, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="w")
-        ctk.CTkFrame(header, width=3, height=14, corner_radius=2, fg_color=self.theme.c("primary")).pack(side="left", padx=(0, 8))
-        ctk.CTkLabel(
-            header,
-            text="EXECUTION LOG",
-            font=font(self.theme, 10, weight="bold"),
-            text_color=self.theme.c("text_muted"),
-        ).pack(side="left")
+        from desktop.win_widgets import win_button, win_check, win_combo, win_entry
 
-        self._filter = ctk.CTkComboBox(
+        ctk.CTkLabel(
             toolbar,
+            text="Level:",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+        ).grid(row=0, column=0, sticky="w")
+
+        self._filter = win_combo(
+            toolbar,
+            self.theme,
             values=list(LEVELS),
             width=108,
-            height=32,
-            font=font(self.theme, 11),
-            fg_color=self.theme.c("bg_elevated"),
-            border_color=self.theme.c("border"),
-            button_color=self.theme.c("bg_card_hover"),
-            dropdown_fg_color=self.theme.c("bg_card"),
             command=lambda _: self._render(),
         )
         self._filter.set("ALL")
-        self._filter.grid(row=0, column=1, padx=(14, 8))
+        self._filter.grid(row=0, column=1, padx=(6, 12))
 
-        self._search = ctk.CTkEntry(
-            toolbar,
-            placeholder_text="Search logs…",
-            height=32,
-            font=font(self.theme, 11),
-            fg_color=self.theme.c("bg_elevated"),
-            border_color=self.theme.c("border"),
-            corner_radius=self.theme.radius("sm"),
-        )
-        self._search.grid(row=0, column=2, sticky="ew", padx=(0, 8))
+        self._search = win_entry(toolbar, self.theme, placeholder="Search logs…", width=200)
+        self._search.grid(row=0, column=2, sticky="ew", padx=(0, 12))
         self._search.bind("<KeyRelease>", lambda _: self._render())
 
-        ctk.CTkCheckBox(
-            toolbar,
-            text="Auto-scroll",
-            variable=self._auto_scroll,
-            font=font(self.theme, 11),
-            text_color=self.theme.c("text_secondary"),
-            fg_color=self.theme.c("primary"),
-            hover_color=self.theme.c("primary_hover"),
-            border_color=self.theme.c("border"),
-            width=20,
-            height=20,
-        ).grid(row=0, column=3, padx=(0, 8))
+        win_check(toolbar, self.theme, text="Auto-scroll", variable=self._auto_scroll).grid(
+            row=0, column=3, padx=(0, 12)
+        )
 
-        download_menu = ctk.CTkOptionMenu(
+        download_menu = win_combo(
             toolbar,
+            self.theme,
             values=["Download CSV", "Download PDF"],
             command=self._on_download,
             width=120,
-            height=28,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color=self.theme.c("bg_card"),
-            button_color=self.theme.c("bg_card_hover"),
-            button_hover_color=self.theme.c("bg_elevated"),
-            dropdown_fg_color=self.theme.c("bg_card"),
-            text_color=self.theme.c("text_primary"),
         )
         download_menu.set("Download")
         download_menu.grid(row=0, column=4, padx=(0, 8))
 
-        clear_btn = ctk.CTkButton(
-            toolbar,
-            text="Clear",
-            width=64,
-            height=32,
-            corner_radius=self.theme.radius("sm"),
-            fg_color=self.theme.c("bg_elevated"),
-            hover_color=self.theme.c("bg_card_hover"),
-            border_width=1,
-            border_color=self.theme.c("border"),
-            text_color=self.theme.c("text_secondary"),
-            font=font(self.theme, 11),
-            command=self.clear,
-        )
+        clear_btn = win_button(toolbar, self.theme, text="Clear", command=self.clear, width=64)
         clear_btn.grid(row=0, column=5)
 
         self._text = ctk.CTkTextbox(
             self,
-            font=ctk.CTkFont(family="Cascadia Mono", size=11),
+            font=self.theme.font(9, mono=True),
             fg_color=self.theme.c("terminal_bg") if not self.theme.is_light else self.theme.c("bg_input"),
             border_width=1,
-            border_color=self.theme.c("border"),
-            text_color=self.theme.c("text_secondary"),
-            corner_radius=self.theme.radius("md"),
+            border_color=self.theme.c("border_entry"),
+            text_color=self.theme.c("text_primary"),
+            corner_radius=0,
             activate_scrollbars=True,
         )
-        self._text.grid(row=2, column=0, padx=16, pady=(0, 12), sticky="nsew")
+        self._text.grid(row=2, column=0, padx=8, pady=(0, 8), sticky="nsew")
         self._text.configure(state="disabled")
 
     def _configure_tags(self) -> None:
@@ -246,18 +204,18 @@ class ExecutionLogPanel(ctk.CTkFrame):
 
     def apply_theme(self, theme: ThemeManager) -> None:
         self.theme = theme
-        self.configure(fg_color=self._panel_bg(theme), border_color=theme.c("border"))
+        self.configure(fg_color=self._panel_bg(theme), border_color=theme.c("border_group"))
         self._filter.configure(
-            fg_color=theme.c("bg_elevated"),
-            border_color=theme.c("border"),
-            button_color=theme.c("bg_card_hover"),
-            dropdown_fg_color=theme.c("bg_card"),
+            fg_color=theme.c("bg_input"),
+            button_color=theme.c("btn_fill"),
+            dropdown_fg_color=theme.c("surface"),
+            text_color=theme.c("text_primary"),
         )
-        self._search.configure(fg_color=theme.c("bg_elevated"), border_color=theme.c("border"))
+        self._search.configure(fg_color=theme.c("bg_input"), border_color=theme.c("border_entry"))
         self._text.configure(
             fg_color=theme.c("terminal_bg") if not theme.is_light else theme.c("bg_input"),
-            border_color=theme.c("border"),
-            text_color=theme.c("text_secondary"),
+            border_color=theme.c("border_entry"),
+            text_color=theme.c("text_primary"),
         )
         self._configure_tags()
 
@@ -281,7 +239,7 @@ class ExecutionLogPanel(ctk.CTkFrame):
             if self._chip_label is not None:
                 self._chip_label.configure(text=spec["label"])
             if self._chip_row is not None and not self._chip_row.winfo_manager():
-                self._chip_row.grid(row=0, column=0, sticky="w", padx=16, pady=(10, 0))
+                self._chip_row.grid(row=0, column=0, sticky="w", padx=8, pady=(8, 0))
             # Keep the level combo aligned with alerts when possible.
             if preset == "alerts":
                 try:

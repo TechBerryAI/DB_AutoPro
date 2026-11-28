@@ -31,6 +31,37 @@ TARGET_IDENTITY_FALLBACK_SQL = (
 SOURCE_IDENTITY_SQL = "SELECT version() AS version, current_database() AS database_name"
 
 
+@dataclass(frozen=True)
+class MysqlSourceProfile:
+    """How a source engine plugs into the MySQL precheck."""
+
+    label: str
+    engine: str
+    identity_sql: str
+    version_ok: object  # callable(version_text) -> bool
+    list_tables: object  # callable(source_query) -> list[str]
+    load_table: object  # callable(source_query, name) -> TableSpec
+    tables_word: str = "tables"
+    require_database: bool = False
+    value_adapter: object = None  # callable() -> callable(value, column)
+    skip_pg_inventory: bool = False
+
+
+def _pg_tables(source_query) -> list[str]:
+    return [str(row.get("table_name")) for row in source_query(PUBLIC_TABLES_SQL)]
+
+
+POSTGRESQL_SOURCE = MysqlSourceProfile(
+    label="PostgreSQL",
+    engine="postgresql_to_mysql",
+    identity_sql=SOURCE_IDENTITY_SQL,
+    version_ok=lambda version: "postgresql" in version.lower(),
+    list_tables=_pg_tables,
+    load_table=load_table,
+    tables_word="public tables",
+)
+
+
 @dataclass
 class Check:
     code: str
@@ -56,6 +87,9 @@ class PgMysqlPrecheck:
     target_version: str = ""
     target_server_id: str = ""
     dest_will_create: bool = False
+    engine: str = "postgresql_to_mysql"
+    source_label: str = "PostgreSQL"
+    value_adapter: object = None
 
 
 def assess_pg_mysql(
@@ -71,9 +105,16 @@ def assess_pg_mysql(
     batch_size: int,
     statement_timeout_ms: int,
     expected_database: str | None = None,
+    source: "MysqlSourceProfile | None" = None,
 ) -> PgMysqlPrecheck:
-    """Read PostgreSQL and MySQL. A PostgreSQL dump is not treated as a MySQL restore."""
-    report = PgMysqlPrecheck(ready=False)
+    """Read source and MySQL. A source dump is not treated as a MySQL restore."""
+    profile = source or POSTGRESQL_SOURCE
+    report = PgMysqlPrecheck(
+        ready=False,
+        engine=profile.engine,
+        source_label=profile.label,
+        value_adapter=profile.value_adapter() if profile.value_adapter else None,
+    )
     if scope not in SCOPES:
         return _stop(report, "scope", f"Migration scope {scope} is not supported.")
     if strategy not in {STRATEGY_SKIP, STRATEGY_FAIL, STRATEGY_REPLACE}:
@@ -87,15 +128,21 @@ def assess_pg_mysql(
     report.checks.append(Check("scope", "pass", f"Scope is {scope}."))
 
     try:
-        source_rows = source_query(SOURCE_IDENTITY_SQL)
+        source_rows = source_query(profile.identity_sql)
     except Exception as exc:
         return _stop(report, "source_identity", f"Source identity could not be read ({exc})")
     source_version = str((source_rows or [{}])[0].get("version") or "")
-    if "postgresql" not in source_version.lower():
-        return _stop(report, "source_type", "The source connection is not PostgreSQL. No schema or data was copied.")
+    if not profile.version_ok(source_version):
+        return _stop(
+            report,
+            "source_type",
+            f"The source connection is not {profile.label}. No schema or data was copied.",
+        )
     report.source_version = source_version
     report.source_database = str((source_rows or [{}])[0].get("database_name") or "")
-    report.checks.append(Check("source_identity", "pass", f"PostgreSQL database {report.source_database}."))
+    if profile.require_database and not report.source_database:
+        return _stop(report, "source_database", f"The {profile.label} connection has no database selected.")
+    report.checks.append(Check("source_identity", "pass", f"{profile.label} database {report.source_database}."))
 
     target_rows, target_error = _target_identity(target_query)
     if target_error:
@@ -139,7 +186,7 @@ def assess_pg_mysql(
                     "target_identity",
                     "warning",
                     f"MySQL database {wanted} is not on this server yet. Start will create an empty database "
-                    f"and copy public tables from {report.source_database}. Users, roles, files, views, "
+                    f"and copy {profile.tables_word} from {report.source_database}. Users, roles, files, views, "
                     "and routines are not copied.",
                 )
             )
@@ -160,19 +207,23 @@ def assess_pg_mysql(
     report.checks.append(Check("privileges", "pass", "The MySQL account can create tables and insert rows."))
 
     try:
-        available = [str(row.get("table_name")) for row in source_query(PUBLIC_TABLES_SQL)]
+        available = list(profile.list_tables(source_query) or [])
     except Exception as exc:
         return _stop(report, "tables", f"Source tables could not be read ({exc})")
     chosen = selected_tables or available
     missing = [name for name in chosen if name not in available]
     if missing:
-        return _stop(report, "tables", "Selected tables are not public tables: " + ", ".join(missing))
+        return _stop(
+            report,
+            "tables",
+            f"Selected tables are not {profile.tables_word}: " + ", ".join(missing),
+        )
     if not chosen:
-        return _stop(report, "tables", "The source has no public tables to migrate.")
+        return _stop(report, "tables", f"The source has no {profile.tables_word} to migrate.")
 
     specs: list[TableSpec] = []
     for name in chosen:
-        spec = load_table(source_query, name)
+        spec = profile.load_table(source_query, name)
         if spec.blocked:
             return _stop(report, "mapping", spec.blocked + " Nothing was copied.")
         specs.append(spec)
@@ -226,19 +277,42 @@ def assess_pg_mysql(
     else:
         report.checks.append(Check("conflicts", "pass", "The selected tables are not already on the MySQL target."))
 
-    found, inventory_errors = _inventory(source_query)
-    report.unsupported.extend(found)
-    report.unsupported.extend(f"schema {name}" for name in _other_schemas(source_query))
-    report.unsupported.extend(inventory_errors)
-    if report.unsupported:
-        report.checks.append(Check("unsupported", "warning", "These objects will not be migrated: " + ", ".join(report.unsupported)))
+    if profile.skip_pg_inventory:
+        report.unsupported.extend(
+            [
+                "views",
+                "procedures",
+                "triggers",
+                "foreign keys",
+                "secondary indexes",
+                "non-dbo schemas",
+            ]
+        )
+        report.checks.append(
+            Check(
+                "unsupported",
+                "warning",
+                "These objects will not be migrated: " + ", ".join(report.unsupported),
+            )
+        )
     else:
-        report.checks.append(Check(
-            "unsupported",
-            "pass",
-            "No views, materialized views, foreign tables, partitioned tables, sequences, routines, "
-            "triggers, policies, enums, domains, composite types, extensions, or non-public schemas were found.",
-        ))
+        found, inventory_errors = _inventory(source_query)
+        report.unsupported.extend(found)
+        report.unsupported.extend(f"schema {name}" for name in _other_schemas(source_query))
+        report.unsupported.extend(inventory_errors)
+        if report.unsupported:
+            report.checks.append(
+                Check("unsupported", "warning", "These objects will not be migrated: " + ", ".join(report.unsupported))
+            )
+        else:
+            report.checks.append(
+                Check(
+                    "unsupported",
+                    "pass",
+                    "No views, materialized views, foreign tables, partitioned tables, sequences, routines, "
+                    "triggers, policies, enums, domains, composite types, extensions, or non-public schemas were found.",
+                )
+            )
     if report.conversions:
         report.checks.append(Check("conversions", "warning", "Lossy or engine-specific conversions: " + " ".join(report.conversions)))
     else:

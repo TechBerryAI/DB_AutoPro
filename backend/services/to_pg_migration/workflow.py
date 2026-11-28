@@ -35,7 +35,7 @@ class ToPgPlan:
 def build_to_pg_plan(precheck: ToPgPrecheck, *, scope: str, strategy: str, batch_size: int, statement_timeout_ms: int) -> ToPgPlan:
     kind = precheck.source_kind or "source"
     lines = [f"[{item.status}] {item.code}: {item.summary}" for item in precheck.checks]
-    lines.append(f"Engine: {kind} to PostgreSQL. Rows are inserted with parameterized statements.")
+    lines.append(f"Engine: {kind} to PostgreSQL. Rows are loaded with bulk COPY (plain text).")
     if not precheck.ready:
         lines.append("The migration is blocked. Nothing will be copied.")
         if precheck.stop_reason:

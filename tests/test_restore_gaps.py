@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from unittest.mock import MagicMock, patch
+
 from backend.models.schemas import (
     BackupCategory,
     BackupMethod,
@@ -13,9 +15,15 @@ from backend.models.schemas import (
     MongoRestoreScope,
     RestoreRequest,
 )
+from backend.connectors.base import ConnectionInfo
 from backend.core.exceptions import RestoreError
 from backend.services.mongo_restore import plan_mongorestore
-from backend.services.restore_catalog import restore_method_label, restore_methods_for
+from backend.services.restore_catalog import (
+    describe_restore_command,
+    restore_method_label,
+    restore_methods_for,
+)
+from backend.services.restore_service import RestoreService
 
 
 def test_mongo_folder_gzip_dump_adds_gzip_flag(tmp_path: Path) -> None:
@@ -117,3 +125,84 @@ def test_restore_catalog_exposes_physical_pg_mysql() -> None:
     assert BackupMethod.MYSQL_PHYSICAL in restore_methods_for(
         DatabaseType.MYSQL, BackupCategory.PHYSICAL
     )
+
+
+def test_describe_restore_command_pg_all_databases() -> None:
+    conn = ConnectionInfo(
+        host="192.168.1.159",
+        port=5432,
+        database="postgres",
+        username="postgres",
+        password="secret",
+    )
+    request = RestoreRequest(
+        profile="default",
+        db_type=DatabaseType.POSTGRESQL,
+        backup_path=r"C:\Backups\postgresql_cluster_full.sql",
+        database=None,
+        pg_restore_all_databases=True,
+    )
+    with patch("backend.services.restore_catalog.resolve_connection", return_value=conn):
+        preview = describe_restore_command(request)
+    assert "all databases (pg_dumpall SQL via maintenance DB)" in preview
+    assert "psql" in preview
+
+
+def test_pg_all_databases_rejects_custom_dump(tmp_path: Path) -> None:
+    dump = tmp_path / "single.dump"
+    dump.write_bytes(b"PGDMP" + b"\x00" * 20)
+    conn = ConnectionInfo(
+        host="127.0.0.1",
+        port=5432,
+        database="postgres",
+        username="postgres",
+        password="secret",
+    )
+    request = RestoreRequest(
+        profile="default",
+        db_type=DatabaseType.POSTGRESQL,
+        backup_path=str(dump),
+        pg_restore_all_databases=True,
+        validate_backup=False,
+    )
+    service = RestoreService()
+    with patch("backend.services.restore_service.resolve_connection", return_value=conn), patch(
+        "backend.services.restore_service.is_pg_custom_dump", return_value=True
+    ):
+        with pytest.raises(RestoreError, match="pg_dumpall"):
+            service._restore_postgresql(request, dump, None)
+
+
+def test_pg_all_databases_uses_postgres_maintenance_db(tmp_path: Path) -> None:
+    sql = tmp_path / "cluster.sql"
+    sql.write_text("-- dumpall\n", encoding="utf-8")
+    conn = ConnectionInfo(
+        host="127.0.0.1",
+        port=5432,
+        database="appdb",
+        username="postgres",
+        password="secret",
+    )
+    request = RestoreRequest(
+        profile="default",
+        db_type=DatabaseType.POSTGRESQL,
+        backup_path=str(sql),
+        pg_restore_all_databases=True,
+        validate_backup=False,
+    )
+    captured: dict = {}
+
+    def fake_run(cmd, env=None, capture_output=True, text=True):
+        captured["cmd"] = list(cmd)
+        return MagicMock(returncode=0, stderr="", stdout="")
+
+    service = RestoreService()
+    with patch("backend.services.restore_service.resolve_connection", return_value=conn), patch(
+        "backend.services.restore_service.is_pg_custom_dump", return_value=False
+    ), patch(
+        "backend.services.restore_service.resolve_local_pg_tool", return_value="psql"
+    ), patch("backend.services.restore_service.subprocess.run", side_effect=fake_run):
+        service._restore_postgresql(request, sql, None)
+
+    assert captured["cmd"][captured["cmd"].index("-d") + 1] == "postgres"
+    assert str(sql) in captured["cmd"]

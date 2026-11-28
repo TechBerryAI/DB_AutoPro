@@ -30,10 +30,29 @@ from backend.services.restore_catalog import (
 from backend.services.restore_service import RestoreService
 from desktop.connection_store import SavedServer, load_saved_servers
 from desktop.db_catalog import fetch_server_databases
-from desktop.design_system import primary_button
+from desktop.design_system import card, primary_button
 from desktop.remote_directory_browser import RemoteDirectoryBrowser
-from desktop.theme import ThemeManager
+from desktop.theme import ThemeManager, themed_scrollable_frame
 from desktop.views.base_view import BaseView
+from desktop.win_widgets import (
+    win_button,
+    win_check,
+    win_combo,
+    win_default_button,
+    win_entry,
+    win_page_header,
+    win_progress,
+)
+
+ALL_DATABASES_LABEL = "All databases"
+SELECT_DATABASE_LABEL = "Select a database"
+_IGNORED_DATABASE_VALUES = {
+    "",
+    "CTkComboBox",
+    ALL_DATABASES_LABEL,
+    SELECT_DATABASE_LABEL,
+    "Loading databases...",
+}
 
 
 class RestoreView(BaseView):
@@ -104,8 +123,52 @@ class RestoreView(BaseView):
         self._other_ssh_password_visible = not self._other_ssh_password_visible
         self.other_ssh_password.configure(show="" if self._other_ssh_password_visible else "*")
         self.other_ssh_password_toggle.configure(
-            text="🙈" if self._other_ssh_password_visible else "👁"
+            text="Hide" if self._other_ssh_password_visible else "Show"
         )
+
+    def _win_label(self, parent, text: str, **grid) -> ctk.CTkLabel:
+        label = ctk.CTkLabel(
+            parent,
+            text=text if text.endswith(":") else f"{text}:",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            width=140,
+            anchor="e",
+        )
+        if grid:
+            label.grid(**grid)
+        return label
+
+    def _win_hint(self, parent, text: str, *, wraplength: int = 560) -> ctk.CTkLabel:
+        return ctk.CTkLabel(
+            parent,
+            text=text,
+            font=self.theme.font(8),
+            text_color=self.theme.c("text_secondary"),
+            justify="left",
+            anchor="w",
+            wraplength=wraplength,
+        )
+
+    def _win_seg(self, parent, values: list[str], command) -> ctk.CTkSegmentedButton:
+        return ctk.CTkSegmentedButton(
+            parent,
+            values=values,
+            command=command,
+            corner_radius=0,
+            border_width=1,
+            fg_color=self.theme.c("btn_fill"),
+            selected_color=self.theme.c("primary"),
+            selected_hover_color=self.theme.c("primary_hover"),
+            unselected_color=self.theme.c("btn_fill"),
+            unselected_hover_color=self.theme.c("btn_hover_fill"),
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9),
+            height=23,
+        )
+
+    def _transparent(self, parent) -> ctk.CTkFrame:
+        return ctk.CTkFrame(parent, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
 
     def _other_ssh_ready(self) -> bool:
         return bool(
@@ -174,6 +237,26 @@ class RestoreView(BaseView):
 
     def _is_mongodb_session(self) -> bool:
         return self._active_db_type() == DatabaseType.MONGODB
+
+    def _is_postgresql_session(self) -> bool:
+        return self._active_db_type() == DatabaseType.POSTGRESQL
+
+    def _pg_logical_all_databases_enabled(self) -> bool:
+        return (
+            self._is_postgresql_session()
+            and self._category == BackupCategory.LOGICAL
+        )
+
+    def _wants_all_postgresql_databases(self) -> bool:
+        if not hasattr(self, "database"):
+            return False
+        return (
+            self._pg_logical_all_databases_enabled()
+            and self.database.get().strip() == ALL_DATABASES_LABEL
+        )
+
+    def _is_mssql_session(self) -> bool:
+        return self._active_db_type() == DatabaseType.MSSQL
 
     def _ssh_available(self) -> bool:
         return bool(
@@ -293,56 +376,57 @@ class RestoreView(BaseView):
         self._apply_connection_ssh_to_other_form()
 
     def _build_ui(self) -> None:
+        # Windows 10 Restore page — style only; restore workflow unchanged.
+        self.configure(fg_color=self.theme.c("bg_dialog"))
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        from desktop.theme import themed_scrollable_frame
-
-        scroll = themed_scrollable_frame(self, self.theme)
-        scroll.grid(row=0, column=0, sticky="nsew", padx=24, pady=(16, 12))
+        scroll = themed_scrollable_frame(self, self.theme, fg_color=self.theme.c("bg_dialog"))
+        scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         scroll.grid_columnconfigure(0, weight=1)
 
         context = self.create_connection_context(scroll)
         if context:
             context.pack(fill="x", pady=(0, 8))
 
-        from desktop.ops_widgets import page_header
-
-        page_header(
+        win_page_header(
             scroll,
             self.theme,
             "Restore",
             subtitle="Restore databases from logical or physical backups.",
-            pady=(0, 12),
-        )
+        ).pack(anchor="w", fill="x", pady=(0, 8))
 
-        form = self.card_frame(scroll)
-        form.pack(fill="x", pady=(0, 12))
+        form_shell, form = card(scroll, self.theme, title="Restore settings")
+        form_shell.pack(fill="x", pady=(0, 8))
         form.grid_columnconfigure(1, weight=1)
 
         active_type = self.get_active_db_type()
-        ctk.CTkLabel(form, text="Database Type:").grid(row=0, column=0, padx=16, pady=10, sticky="w")
-        self.db_type = ctk.CTkComboBox(
-            form, values=self.DB_TYPES, command=self._on_db_type_changed
+        self._win_label(form, "Database Type", row=0, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.db_type = win_combo(
+            form, self.theme, values=self.DB_TYPES, command=self._on_db_type_changed, width=280
         )
         self.db_type.set(active_type.value)
-        self.db_type.grid(row=0, column=1, padx=16, pady=10, sticky="ew")
+        self.db_type.grid(row=0, column=1, pady=4, sticky="ew")
         if self.connection:
             self.db_type.configure(state="disabled")
 
-        ctk.CTkLabel(form, text="Connection:").grid(row=1, column=0, padx=16, pady=10, sticky="w")
+        self._win_label(form, "Connection", row=1, column=0, padx=(0, 8), pady=4, sticky="e")
         conn_label = self.connection.name if self.connection else "default"
-        ctk.CTkLabel(form, text=conn_label).grid(row=1, column=1, padx=16, pady=10, sticky="w")
+        ctk.CTkLabel(
+            form,
+            text=conn_label,
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            anchor="w",
+        ).grid(row=1, column=1, pady=4, sticky="w")
 
-        ctk.CTkLabel(form, text="Restore Type:").grid(row=2, column=0, padx=16, pady=10, sticky="nw")
-        type_frame = ctk.CTkFrame(form, fg_color="transparent")
-        type_frame.grid(row=2, column=1, padx=16, pady=10, sticky="ew")
+        self._win_label(form, "Restore Type", row=2, column=0, padx=(0, 8), pady=4, sticky="ne")
+        type_frame = self._transparent(form)
+        type_frame.grid(row=2, column=1, pady=4, sticky="ew")
         type_frame.grid_columnconfigure(0, weight=1)
 
-        self.category_seg = ctk.CTkSegmentedButton(
-            type_frame,
-            values=["Logical", "Physical"],
-            command=self._on_category_changed,
+        self.category_seg = self._win_seg(
+            type_frame, ["Logical", "Physical"], self._on_category_changed
         )
         self.category_seg.set("Logical")
         self.category_seg.grid(row=0, column=0, sticky="w")
@@ -350,204 +434,251 @@ class RestoreView(BaseView):
         self.category_logical_label = ctk.CTkLabel(
             type_frame,
             text="Logical",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("text_primary"),
         )
 
-        self.category_hint = ctk.CTkLabel(
-            type_frame,
-            text=category_description(BackupCategory.LOGICAL),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-        )
-        self.category_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.category_hint = self._win_hint(type_frame, category_description(BackupCategory.LOGICAL))
+        self.category_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        ctk.CTkLabel(form, text="Command:").grid(row=3, column=0, padx=16, pady=10, sticky="nw")
-        self.method = ctk.CTkComboBox(
-            form, values=["mongorestore"], command=self._on_method_changed
+        self._win_label(form, "Command", row=3, column=0, padx=(0, 8), pady=4, sticky="ne")
+        self.method = win_combo(
+            form,
+            self.theme,
+            values=["mongorestore"],
+            command=self._on_method_changed,
+            width=280,
         )
         self.method.set("mongorestore")
-        self.method.grid(row=3, column=1, padx=16, pady=10, sticky="ew")
+        self.method.grid(row=3, column=1, pady=4, sticky="ew")
 
-        self.scope_label = ctk.CTkLabel(form, text="Restore scope:")
-        self.scope_label.grid(row=4, column=0, padx=16, pady=10, sticky="nw")
-        scope_col = ctk.CTkFrame(form, fg_color="transparent")
-        scope_col.grid(row=4, column=1, padx=16, pady=10, sticky="ew")
+        self.scope_label = self._win_label(
+            form, "Restore scope", row=4, column=0, padx=(0, 8), pady=4, sticky="ne"
+        )
+        scope_col = self._transparent(form)
+        scope_col.grid(row=4, column=1, pady=4, sticky="ew")
         scope_col.grid_columnconfigure(0, weight=1)
         self.scope_col = scope_col
 
         scope_labels = [mongo_restore_scope_label(s) for s in mongo_restore_scopes()]
-        self.restore_scope = ctk.CTkComboBox(
+        self.restore_scope = win_combo(
             scope_col,
+            self.theme,
             values=scope_labels,
             command=self._on_scope_changed,
+            width=280,
         )
         self.restore_scope.set(mongo_restore_scope_label(MongoRestoreScope.SPECIFIC_DATABASE))
         self.restore_scope.grid(row=0, column=0, sticky="ew")
 
-        self.scope_hint = ctk.CTkLabel(
-            scope_col,
-            text=mongo_restore_scope_hint(MongoRestoreScope.SPECIFIC_DATABASE),
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=520,
+        self.scope_hint = self._win_hint(
+            scope_col, mongo_restore_scope_hint(MongoRestoreScope.SPECIFIC_DATABASE), wraplength=520
         )
-        self.scope_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.scope_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        ctk.CTkLabel(form, text="Database:").grid(row=5, column=0, padx=16, pady=10, sticky="nw")
-        db_col = ctk.CTkFrame(form, fg_color="transparent")
-        db_col.grid(row=5, column=1, padx=16, pady=10, sticky="ew")
+        self._win_label(form, "Database", row=5, column=0, padx=(0, 8), pady=4, sticky="ne")
+        db_col = self._transparent(form)
+        db_col.grid(row=5, column=1, pady=4, sticky="ew")
         db_col.grid_columnconfigure(0, weight=1)
 
         initial_db = ""
         if self.connection and self.connection.database:
             initial_db = self.connection.database
-        self.database = ctk.CTkComboBox(
+        self.database = win_combo(
             db_col,
+            self.theme,
             values=[initial_db] if initial_db else [""],
             command=self._on_database_changed,
+            width=280,
         )
-        if initial_db:
-            self.database.set(initial_db)
-        else:
-            self.database.set("")
+        self.database.set(initial_db if initial_db else "")
         self.database.pack(fill="x")
 
-        self.database_hint = ctk.CTkLabel(
+        self.database_hint = self._win_hint(
             db_col,
-            text="Select the target database from the list on this server.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
+            "Select the target database from the list on this server.",
             wraplength=520,
         )
-        self.database_hint.pack(anchor="w", pady=(6, 0))
+        self.database_hint.pack(anchor="w", pady=(4, 0))
 
-        self.collection_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.collection_frame.grid(row=6, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.collection_frame = self._transparent(form)
+        self.collection_frame.grid(row=6, column=0, columnspan=2, pady=4, sticky="ew")
         self.collection_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.collection_frame, text="Collection:").grid(row=0, column=0, sticky="w", pady=6)
-        self.collection = ctk.CTkEntry(
-            self.collection_frame,
-            placeholder_text="Collection name (e.g. users)",
+        self._win_label(
+            self.collection_frame, "Collection", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
         )
-        self.collection.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self.collection = win_entry(
+            self.collection_frame,
+            self.theme,
+            placeholder="Collection name (e.g. users)",
+            width=280,
+        )
+        self.collection.grid(row=0, column=1, pady=4, sticky="ew")
         self.collection.bind("<KeyRelease>", lambda _e: self._update_command_preview())
 
-        ctk.CTkLabel(
+        self._win_hint(
             self.collection_frame,
-            text="Target collection name (created automatically if it does not exist).",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-        ).grid(row=1, column=1, padx=(12, 0), sticky="w")
+            "Target collection name (created automatically if it does not exist).",
+        ).grid(row=1, column=1, sticky="w")
 
-        self.destination_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.destination_frame.grid(row=7, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        # SQL Server native restore options (shown only on MSSQL connections).
+        self.mssql_frame = self._transparent(form)
+        self.mssql_frame.grid(row=6, column=0, columnspan=2, pady=4, sticky="ew")
+        self.mssql_frame.grid_columnconfigure(1, weight=1)
+
+        self._win_label(
+            self.mssql_frame, "Restore as", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        self.mssql_target_entry = win_entry(
+            self.mssql_frame,
+            self.theme,
+            placeholder="Leave blank to use the Database above, or type a new name",
+            width=280,
+        )
+        self.mssql_target_entry.grid(row=0, column=1, pady=4, sticky="ew")
+        self.mssql_target_entry.bind("<KeyRelease>", lambda _e: self._update_command_preview())
+        self._win_hint(
+            self.mssql_frame,
+            "Existing databases appear in Database. Type a new name here to restore into a new database.",
+            wraplength=520,
+        ).grid(row=1, column=1, sticky="w")
+
+        self.mssql_replace_var = ctk.BooleanVar(value=False)
+        self.mssql_replace_cb = win_check(
+            self.mssql_frame,
+            self.theme,
+            text="Replace existing database (WITH REPLACE)",
+            variable=self.mssql_replace_var,
+            command=self._update_command_preview,
+        )
+        self.mssql_replace_cb.grid(row=2, column=1, sticky="w", pady=2)
+
+        self.mssql_norecovery_var = ctk.BooleanVar(value=False)
+        self.mssql_norecovery_cb = win_check(
+            self.mssql_frame,
+            self.theme,
+            text="Leave restoring (NORECOVERY — apply more backups later)",
+            variable=self.mssql_norecovery_var,
+            command=self._update_command_preview,
+        )
+        self.mssql_norecovery_cb.grid(row=3, column=1, sticky="w", pady=2)
+
+        self._win_label(
+            self.mssql_frame, "Stop at", row=4, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        self.mssql_stopat_entry = win_entry(
+            self.mssql_frame,
+            self.theme,
+            placeholder="Optional — e.g. 2026-11-19 14:30:00 (transaction log only)",
+            width=280,
+        )
+        self.mssql_stopat_entry.grid(row=4, column=1, pady=4, sticky="ew")
+        self.mssql_stopat_entry.bind("<KeyRelease>", lambda _e: self._update_command_preview())
+        self.mssql_frame.grid_remove()
+
+        self.destination_frame = self._transparent(form)
+        self.destination_frame.grid(row=7, column=0, columnspan=2, pady=4, sticky="ew")
         self.destination_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.destination_frame, text="Restore source:").grid(
-            row=0, column=0, sticky="nw", pady=6
+        self._win_label(
+            self.destination_frame,
+            "Restore source",
+            row=0,
+            column=0,
+            sticky="ne",
+            pady=4,
+            padx=(0, 8),
         )
-        dest_col = ctk.CTkFrame(self.destination_frame, fg_color="transparent")
-        dest_col.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        dest_col = self._transparent(self.destination_frame)
+        dest_col.grid(row=0, column=1, pady=4, sticky="ew")
         dest_col.grid_columnconfigure(0, weight=1)
 
-        self.destination_seg = ctk.CTkSegmentedButton(
+        self.destination_seg = self._win_seg(
             dest_col,
-            values=["Local Server", "Linux Server", "Remote Linux Server"],
-            command=self._on_destination_changed,
+            ["Local Server", "Linux Server", "Remote Linux Server"],
+            self._on_destination_changed,
         )
         self.destination_seg.set("Local Server")
         self.destination_seg.grid(row=0, column=0, sticky="w")
 
-        self.destination_hint = ctk.CTkLabel(
-            dest_col,
-            text="Pick a backup file or folder on this PC (Local Server).",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
-            wraplength=520,
+        self.destination_hint = self._win_hint(
+            dest_col, "Pick a backup file or folder on this PC (Local Server).", wraplength=520
         )
-        self.destination_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.destination_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        self.local_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.local_frame.grid(row=8, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.local_frame = self._transparent(form)
+        self.local_frame.grid(row=8, column=0, columnspan=2, pady=4, sticky="ew")
         self.local_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.local_frame, text="Local backup path:").grid(row=0, column=0, sticky="w", pady=6)
-        local_row = ctk.CTkFrame(self.local_frame, fg_color="transparent")
-        local_row.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self._win_label(
+            self.local_frame, "Local backup path", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        local_row = self._transparent(self.local_frame)
+        local_row.grid(row=0, column=1, pady=4, sticky="ew")
         local_row.grid_columnconfigure(0, weight=1)
 
-        self.local_source_entry = ctk.CTkEntry(
+        self.local_source_entry = win_entry(
             local_row,
-            placeholder_text="File or folder path on this PC",
+            self.theme,
+            placeholder="File or folder path on this PC",
+            width=320,
         )
         self.local_source_entry.grid(row=0, column=0, sticky="ew")
         self.local_source_entry.bind("<KeyRelease>", lambda _e: self._update_command_preview())
 
-        ctk.CTkButton(local_row, text="File", width=60, command=self._browse_local_file).grid(
-            row=0, column=1, padx=(8, 0)
-        )
-        ctk.CTkButton(local_row, text="Folder", width=70, command=self._browse_local_folder).grid(
-            row=0, column=2, padx=(6, 0)
-        )
+        win_button(
+            local_row, self.theme, text="File", command=self._browse_local_file, width=75
+        ).grid(row=0, column=1, padx=(8, 0))
+        win_button(
+            local_row, self.theme, text="Folder", command=self._browse_local_folder, width=75
+        ).grid(row=0, column=2, padx=(6, 0))
 
-        self.local_hint = ctk.CTkLabel(
-            self.local_frame,
-            text="Browse or type a backup file/folder on this PC.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
+        self.local_hint = self._win_hint(
+            self.local_frame, "Browse or type a backup file/folder on this PC."
         )
-        self.local_hint.grid(row=1, column=1, padx=(12, 0), sticky="w")
+        self.local_hint.grid(row=1, column=1, sticky="w")
 
-        self.connected_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.connected_frame.grid(row=9, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.connected_frame = self._transparent(form)
+        self.connected_frame.grid(row=9, column=0, columnspan=2, pady=4, sticky="ew")
         self.connected_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.connected_frame, text="Server backup path:").grid(
-            row=0, column=0, sticky="nw", pady=6
+        self._win_label(
+            self.connected_frame,
+            "Server backup path",
+            row=0,
+            column=0,
+            sticky="ne",
+            pady=4,
+            padx=(0, 8),
         )
-        connected_col = ctk.CTkFrame(self.connected_frame, fg_color="transparent")
-        connected_col.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        connected_col = self._transparent(self.connected_frame)
+        connected_col.grid(row=0, column=1, pady=4, sticky="ew")
         connected_col.grid_columnconfigure(0, weight=1)
 
-        self.connected_source_entry = ctk.CTkEntry(
+        self.connected_source_entry = win_entry(
             connected_col,
-            placeholder_text="Path on connected Linux server, e.g. /mnt/backup/...",
+            self.theme,
+            placeholder="Path on connected Linux server, e.g. /mnt/backup/...",
+            width=320,
         )
         self.connected_source_entry.grid(row=0, column=0, sticky="ew")
         self.connected_source_entry.bind("<KeyRelease>", lambda _e: self._update_command_preview())
 
-        ctk.CTkLabel(
+        self._win_hint(
             self.connected_frame,
-            text="Browse the Linux server linked to this connection (SSH required).",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
+            "Browse the Linux server linked to this connection (SSH required).",
             wraplength=520,
-        ).grid(row=1, column=1, padx=(12, 0), sticky="w")
+        ).grid(row=1, column=1, sticky="w")
 
         ctk.CTkLabel(
             self.connected_frame,
             text="Browse connected server",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("text_primary"),
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 4))
 
-        connected_browser_host = ctk.CTkFrame(self.connected_frame, fg_color="transparent")
+        connected_browser_host = self._transparent(self.connected_frame)
         connected_browser_host.grid(row=3, column=0, columnspan=2, sticky="ew")
         connected_browser_host.grid_columnconfigure(0, weight=1)
         self._connected_browser = RemoteDirectoryBrowser(
@@ -559,69 +690,76 @@ class RestoreView(BaseView):
         )
         self._connected_browser.grid(row=0, column=0, sticky="ew")
 
-        self.other_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.other_frame.grid(row=10, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.other_frame = self._transparent(form)
+        self.other_frame.grid(row=10, column=0, columnspan=2, pady=4, sticky="ew")
         self.other_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.other_frame, text="Linux host:").grid(row=0, column=0, sticky="w", pady=6)
-        self.other_ssh_host = ctk.CTkEntry(self.other_frame, placeholder_text="e.g. 192.168.1.50")
-        self.other_ssh_host.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self._win_label(
+            self.other_frame, "Linux host", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        self.other_ssh_host = win_entry(
+            self.other_frame, self.theme, placeholder="e.g. 192.168.1.50", width=280
+        )
+        self.other_ssh_host.grid(row=0, column=1, pady=4, sticky="ew")
         self.other_ssh_host.bind("<KeyRelease>", lambda _e: self._on_other_ssh_changed())
 
-        ctk.CTkLabel(self.other_frame, text="SSH port:").grid(row=1, column=0, sticky="w", pady=6)
-        self.other_ssh_port = ctk.CTkEntry(self.other_frame, placeholder_text="22")
-        self.other_ssh_port.insert(0, "22")
-        self.other_ssh_port.grid(row=1, column=1, padx=(12, 0), pady=6, sticky="ew")
-
-        ctk.CTkLabel(self.other_frame, text="Linux username:").grid(row=2, column=0, sticky="w", pady=6)
-        self.other_ssh_user = ctk.CTkEntry(
-            self.other_frame, placeholder_text="e.g. ubuntu, root, techadmin"
+        self._win_label(
+            self.other_frame, "SSH port", row=1, column=0, sticky="e", pady=4, padx=(0, 8)
         )
-        self.other_ssh_user.grid(row=2, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self.other_ssh_port = win_entry(self.other_frame, self.theme, placeholder="22", width=120)
+        self.other_ssh_port.insert(0, "22")
+        self.other_ssh_port.grid(row=1, column=1, pady=4, sticky="w")
+
+        self._win_label(
+            self.other_frame, "Linux username", row=2, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        self.other_ssh_user = win_entry(
+            self.other_frame, self.theme, placeholder="e.g. ubuntu, root, techadmin", width=280
+        )
+        self.other_ssh_user.grid(row=2, column=1, pady=4, sticky="ew")
         self.other_ssh_user.bind("<KeyRelease>", lambda _e: self._on_other_ssh_changed())
 
-        ctk.CTkLabel(self.other_frame, text="Linux password:").grid(row=3, column=0, sticky="w", pady=6)
-        other_pw_row = ctk.CTkFrame(self.other_frame, fg_color="transparent")
-        other_pw_row.grid(row=3, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self._win_label(
+            self.other_frame, "Linux password", row=3, column=0, sticky="e", pady=4, padx=(0, 8)
+        )
+        other_pw_row = self._transparent(self.other_frame)
+        other_pw_row.grid(row=3, column=1, pady=4, sticky="ew")
         other_pw_row.grid_columnconfigure(0, weight=1)
-        self.other_ssh_password = ctk.CTkEntry(other_pw_row, placeholder_text="password", show="*")
+        self.other_ssh_password = win_entry(
+            other_pw_row, self.theme, placeholder="password", width=220, show="*"
+        )
         self.other_ssh_password.grid(row=0, column=0, sticky="ew")
         self.other_ssh_password.bind("<KeyRelease>", lambda _e: self._on_other_ssh_changed())
-        self.other_ssh_password_toggle = ctk.CTkButton(
+        self.other_ssh_password_toggle = win_button(
             other_pw_row,
-            text="👁",
-            width=40,
-            fg_color=self.theme.c("bg_elevated"),
-            hover_color=self.theme.c("bg_card_hover"),
-            text_color=self.theme.c("text_primary"),
-            border_width=1,
-            border_color=self.theme.c("border"),
-            font=ctk.CTkFont(size=16),
+            self.theme,
+            text="Show",
             command=self._toggle_other_ssh_password_visibility,
+            width=75,
         )
         self.other_ssh_password_toggle.grid(row=0, column=1, padx=(8, 0))
 
-        connect_row = ctk.CTkFrame(self.other_frame, fg_color="transparent")
+        connect_row = self._transparent(self.other_frame)
         connect_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 6))
-        ctk.CTkButton(
+        win_default_button(
             connect_row,
+            self.theme,
             text="Connect & Browse",
-            width=150,
             command=self._connect_other_server,
-            fg_color=self.theme.c("primary"),
-            hover_color=self.theme.c("primary_hover"),
+            width=120,
         ).pack(side="left")
-        ctk.CTkButton(
+        win_button(
             connect_row,
+            self.theme,
             text="Use connection SSH",
-            width=150,
             command=self._apply_connection_ssh_to_other_form,
+            width=130,
         ).pack(side="left", padx=(8, 0))
         self.other_connect_hint = ctk.CTkLabel(
             connect_row,
             text="Fill host, username, and password, then click Connect & Browse.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(8),
+            text_color=self.theme.c("text_secondary"),
             anchor="w",
         )
         self.other_connect_hint.pack(side="left", padx=(12, 0))
@@ -629,36 +767,46 @@ class RestoreView(BaseView):
         self.other_ssh_status = ctk.CTkFrame(
             self.other_frame,
             fg_color=self.theme.c("success_muted"),
-            corner_radius=8,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("success"),
         )
         self.other_ssh_status.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self.other_ssh_status.grid_columnconfigure(0, weight=1)
         self.other_ssh_status_label = ctk.CTkLabel(
             self.other_ssh_status,
             text="",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("success"),
             anchor="w",
             justify="left",
         )
-        self.other_ssh_status_label.grid(row=0, column=0, padx=12, pady=10, sticky="ew")
+        self.other_ssh_status_label.grid(row=0, column=0, padx=8, pady=6, sticky="ew")
         self.other_ssh_status.grid_remove()
 
-        self.other_browse_section = ctk.CTkFrame(self.other_frame, fg_color="transparent")
+        self.other_browse_section = self._transparent(self.other_frame)
         self.other_browse_section.grid(row=6, column=0, columnspan=2, sticky="ew")
         self.other_browse_section.grid_columnconfigure(1, weight=1)
         self.other_browse_section.grid_remove()
 
-        ctk.CTkLabel(self.other_browse_section, text="Backup path:").grid(
-            row=0, column=0, sticky="nw", pady=6
+        self._win_label(
+            self.other_browse_section,
+            "Backup path",
+            row=0,
+            column=0,
+            sticky="ne",
+            pady=4,
+            padx=(0, 8),
         )
-        other_path_col = ctk.CTkFrame(self.other_browse_section, fg_color="transparent")
-        other_path_col.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        other_path_col = self._transparent(self.other_browse_section)
+        other_path_col.grid(row=0, column=1, pady=4, sticky="ew")
         other_path_col.grid_columnconfigure(0, weight=1)
 
-        self.other_source_entry = ctk.CTkEntry(
+        self.other_source_entry = win_entry(
             other_path_col,
-            placeholder_text="Path on the Remote Linux Server",
+            self.theme,
+            placeholder="Path on the Remote Linux Server",
+            width=320,
         )
         self.other_source_entry.grid(row=0, column=0, sticky="ew")
         self.other_source_entry.bind("<KeyRelease>", lambda _e: self._on_other_path_typed())
@@ -666,11 +814,11 @@ class RestoreView(BaseView):
         ctk.CTkLabel(
             self.other_browse_section,
             text="Browse Remote Linux Server",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("text_primary"),
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 4))
 
-        other_browser_host = ctk.CTkFrame(self.other_browse_section, fg_color="transparent")
+        other_browser_host = self._transparent(self.other_browse_section)
         other_browser_host.grid(row=2, column=0, columnspan=2, sticky="ew")
         other_browser_host.grid_columnconfigure(0, weight=1)
         self._other_browser = RemoteDirectoryBrowser(
@@ -683,127 +831,152 @@ class RestoreView(BaseView):
         self._other_browser.grid(row=0, column=0, sticky="ew")
         self._other_browser.set_enabled(False)
 
-        self.restore_target_frame = ctk.CTkFrame(self.other_frame, fg_color="transparent")
+        self.restore_target_frame = self._transparent(self.other_frame)
         self.restore_target_frame.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.restore_target_frame.grid_columnconfigure(1, weight=1)
         self.restore_target_frame.grid_remove()
 
-        ctk.CTkLabel(self.restore_target_frame, text="Restore destination:").grid(
-            row=0, column=0, sticky="nw", pady=6
+        self._win_label(
+            self.restore_target_frame,
+            "Restore destination",
+            row=0,
+            column=0,
+            sticky="ne",
+            pady=4,
+            padx=(0, 8),
         )
-        restore_target_col = ctk.CTkFrame(self.restore_target_frame, fg_color="transparent")
-        restore_target_col.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        restore_target_col = self._transparent(self.restore_target_frame)
+        restore_target_col.grid(row=0, column=1, pady=4, sticky="ew")
         restore_target_col.grid_columnconfigure(0, weight=1)
 
-        self.restore_target_seg = ctk.CTkSegmentedButton(
+        self.restore_target_seg = self._win_seg(
             restore_target_col,
-            values=["Local Server", "Linux Server"],
-            command=self._on_restore_target_changed,
+            ["Local Server", "Linux Server"],
+            self._on_restore_target_changed,
         )
         self.restore_target_seg.set("Local Server")
         self.restore_target_seg.grid(row=0, column=0, sticky="w")
 
-        self.restore_target_hint = ctk.CTkLabel(
+        self.restore_target_hint = self._win_hint(
             restore_target_col,
-            text="Restore on this PC using the downloaded backup.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
+            "Restore on this PC using the downloaded backup.",
             wraplength=520,
         )
-        self.restore_target_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.restore_target_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        self.remote_binary_frame = ctk.CTkFrame(form, fg_color="transparent")
-        self.remote_binary_frame.grid(row=11, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+        self.remote_binary_frame = self._transparent(form)
+        self.remote_binary_frame.grid(row=11, column=0, columnspan=2, pady=4, sticky="ew")
         self.remote_binary_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.remote_binary_frame, text="Mongorestore binary:").grid(
-            row=0, column=0, sticky="w", pady=6
-        )
-        self.remote_binary = ctk.CTkEntry(
+        self._win_label(
             self.remote_binary_frame,
-            placeholder_text="Leave blank to auto-detect on the Linux server",
+            "Mongorestore binary",
+            row=0,
+            column=0,
+            sticky="e",
+            pady=4,
+            padx=(0, 8),
         )
-        self.remote_binary.grid(row=0, column=1, padx=(12, 0), pady=6, sticky="ew")
+        self.remote_binary = win_entry(
+            self.remote_binary_frame,
+            self.theme,
+            placeholder="Leave blank to auto-detect on the Linux server",
+            width=280,
+        )
+        self.remote_binary.grid(row=0, column=1, pady=4, sticky="ew")
         self.remote_binary.bind("<KeyRelease>", lambda _e: self._update_command_preview())
-        ctk.CTkLabel(
+        self._win_hint(
             self.remote_binary_frame,
-            text="Leave blank unless mongorestore is outside PATH and not under a usual install folder.",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
-            justify="left",
-            anchor="w",
+            "Leave blank unless mongorestore is outside PATH and not under a usual install folder.",
             wraplength=520,
-        ).grid(row=1, column=1, padx=(12, 0), sticky="w")
+        ).grid(row=1, column=1, sticky="w")
 
         self.gzip_var = ctk.BooleanVar(value=False)
-        self.gzip_cb = ctk.CTkCheckBox(
+        self.gzip_cb = win_check(
             form,
+            self.theme,
             text="Gzip archive (--gzip)",
             variable=self.gzip_var,
             command=self._update_command_preview,
         )
-        self.gzip_cb.grid(row=12, column=0, columnspan=2, padx=16, pady=6, sticky="w")
+        self.gzip_cb.grid(row=12, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         self.drop_var = ctk.BooleanVar(value=False)
-        self.drop_cb = ctk.CTkCheckBox(
+        self.drop_cb = win_check(
             form,
+            self.theme,
             text="Drop existing collections before restore (--drop)",
             variable=self.drop_var,
             command=self._update_command_preview,
         )
-        self.drop_cb.grid(row=13, column=0, columnspan=2, padx=16, pady=6, sticky="w")
+        self.drop_cb.grid(row=13, column=0, columnspan=2, sticky="w", pady=2)
 
         self.validate_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(
+        win_check(
             form,
+            self.theme,
             text="Validate before restore",
             variable=self.validate_var,
-        ).grid(row=14, column=0, columnspan=2, padx=16, pady=6, sticky="w")
+        ).grid(row=14, column=0, columnspan=2, sticky="w", pady=2)
 
-        ctk.CTkLabel(form, text="Preview:").grid(row=15, column=0, padx=16, pady=10, sticky="nw")
-        self.command_preview = ctk.CTkTextbox(form, height=88, activate_scrollbars=True)
-        self.command_preview.grid(row=15, column=1, padx=16, pady=10, sticky="ew")
+        self._win_label(form, "Preview", row=15, column=0, padx=(0, 8), pady=4, sticky="ne")
+        self.command_preview = ctk.CTkTextbox(
+            form,
+            height=88,
+            activate_scrollbars=True,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_entry"),
+            fg_color=self.theme.c("surface"),
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9, mono=True),
+        )
+        self.command_preview.grid(row=15, column=1, pady=4, sticky="ew")
         self.command_preview.configure(state="disabled")
 
-        btn_frame = ctk.CTkFrame(form, fg_color="transparent")
-        btn_frame.grid(row=16, column=0, columnspan=2, padx=16, pady=(4, 16), sticky="ew")
+        btn_frame = self._transparent(form)
+        btn_frame.grid(row=16, column=0, columnspan=2, pady=(8, 8), sticky="ew")
 
-        # Same charcoal/primary CTA as Migration "Start Migration".
         primary_button(
             btn_frame,
             self.theme,
             text="Run Restore",
             command=self._run_restore,
-            width=140,
-            height=38,
+            width=100,
         ).pack(side="left")
 
-        progress_frame = ctk.CTkFrame(scroll, fg_color="transparent")
-        progress_frame.pack(fill="x", pady=(0, 8))
+        progress_shell, progress_body = card(scroll, self.theme, title="Progress")
+        progress_shell.pack(fill="x", pady=(0, 8))
 
-        self.progress = ctk.CTkProgressBar(progress_frame)
-        self.progress.set(0)
+        self.progress = win_progress(progress_body, self.theme)
         self.progress.pack(fill="x", pady=(0, 6))
 
-        self.status_label = ctk.CTkLabel(progress_frame, text="Ready", font=ctk.CTkFont(size=12))
+        self.status_label = ctk.CTkLabel(
+            progress_body,
+            text="Ready",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            anchor="w",
+        )
         self.status_label.pack(anchor="w")
 
-        results_card = self.card_frame(scroll)
-        results_card.pack(fill="both", expand=True, pady=(0, 8))
-        results_card.grid_columnconfigure(0, weight=1)
-        results_card.grid_rowconfigure(1, weight=1)
+        results_shell, results_body = card(scroll, self.theme, title="Results")
+        results_shell.pack(fill="both", expand=True, pady=(0, 8))
+        results_body.grid_columnconfigure(0, weight=1)
+        results_body.grid_rowconfigure(0, weight=1)
 
-        ctk.CTkLabel(
-            results_card,
-            text="Results",
-            font=ctk.CTkFont(size=13, weight="bold"),
+        self.results = ctk.CTkTextbox(
+            results_body,
+            height=160,
+            activate_scrollbars=True,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_entry"),
+            fg_color=self.theme.c("surface"),
             text_color=self.theme.c("text_primary"),
-        ).grid(row=0, column=0, padx=16, pady=(14, 8), sticky="w")
-
-        self.results = ctk.CTkTextbox(results_card, height=160, activate_scrollbars=True)
-        self.results.grid(row=1, column=0, padx=16, pady=(0, 16), sticky="nsew")
+            font=self.theme.font(9, mono=True),
+        )
+        self.results.grid(row=0, column=0, sticky="nsew")
 
     def _active_db_type(self) -> DatabaseType:
         if self.connection:
@@ -821,16 +994,32 @@ class RestoreView(BaseView):
             self.category_seg.grid_remove()
             self.category_logical_label.grid(row=0, column=0, sticky="w")
             self.category_hint.configure(text=category_description(BackupCategory.LOGICAL))
+        elif self._is_mssql_session():
+            self._category = BackupCategory.PHYSICAL
+            self.category_logical_label.grid_remove()
+            self.category_seg.grid(row=0, column=0, sticky="w")
+            self.category_seg.set("Physical")
+            self.category_seg.configure(state="disabled")
+            self.category_hint.configure(
+                text="SQL Server native restore: RESTORE DATABASE / RESTORE LOG from a .bak or .trn on the SQL Server machine."
+            )
         else:
             self.category_logical_label.grid_remove()
             self.category_seg.grid(row=0, column=0, sticky="w")
+            self.category_seg.configure(state="normal")
 
     def _on_category_changed(self, value: str) -> None:
         if self._is_mongodb_session():
             return
+        if self._is_mssql_session():
+            self._category = BackupCategory.PHYSICAL
+            self.category_seg.set("Physical")
+            self._refresh_methods()
+            return
         self._category = BackupCategory.PHYSICAL if value == "Physical" else BackupCategory.LOGICAL
         self.category_hint.configure(text=category_description(self._category))
         self._refresh_methods()
+        self._reapply_database_dropdown_options()
 
     def _on_method_changed(self, _value: str | None = None) -> None:
         self._sync_mongo_fields()
@@ -1033,13 +1222,24 @@ class RestoreView(BaseView):
             maybe_offer_host_key_trust(self, host_key_error)
 
     def _browse_local_file(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Select restore source file",
-            filetypes=[
-                ("Backup files", "*.dump *.sql *.gz *.archive *.bson *.bak"),
-                ("All files", "*.*"),
-            ],
-        )
+        if self._is_mssql_session():
+            path = filedialog.askopenfilename(
+                title="Select SQL Server backup file",
+                filetypes=[
+                    ("SQL Server backup", "*.bak *.trn *.bkp"),
+                    ("Full / differential (.bak)", "*.bak"),
+                    ("Transaction log (.trn)", "*.trn"),
+                    ("All files", "*.*"),
+                ],
+            )
+        else:
+            path = filedialog.askopenfilename(
+                title="Select restore source file",
+                filetypes=[
+                    ("Backup files", "*.dump *.sql *.gz *.archive *.bson *.bak"),
+                    ("All files", "*.*"),
+                ],
+            )
         if path:
             self._set_local_source(path)
 
@@ -1082,7 +1282,16 @@ class RestoreView(BaseView):
         self._update_command_preview()
 
     def _restore_database_name(self) -> str | None:
-        return self.database.get().strip() or None
+        if self._wants_all_postgresql_databases():
+            return None
+        if self._is_mssql_session() and hasattr(self, "mssql_target_entry"):
+            typed = self.mssql_target_entry.get().strip()
+            if typed:
+                return typed
+        value = self.database.get().strip()
+        if value in _IGNORED_DATABASE_VALUES:
+            return None
+        return value or None
 
     def _populate_database_dropdown(self) -> None:
         """Fetch databases from the connected server and fill the Database dropdown."""
@@ -1099,23 +1308,49 @@ class RestoreView(BaseView):
 
         threading.Thread(target=task, daemon=True).start()
 
+    def _database_names_from_dropdown(self) -> list[str]:
+        if not hasattr(self, "database"):
+            return []
+        return [
+            str(name)
+            for name in (self.database.cget("values") or [])
+            if str(name) not in _IGNORED_DATABASE_VALUES
+        ]
+
+    def _reapply_database_dropdown_options(self) -> None:
+        if not hasattr(self, "database"):
+            return
+        names = self._database_names_from_dropdown()
+        if names or self._pg_logical_all_databases_enabled():
+            self._set_database_values(names)
+
     def _set_database_values(self, names: list[str]) -> None:
         if not hasattr(self, "database"):
             return
         current = self.database.get().strip()
-        values = names or ([current] if current else [""])
+        if self._pg_logical_all_databases_enabled():
+            values = [ALL_DATABASES_LABEL, *names] if names else [ALL_DATABASES_LABEL]
+        else:
+            values = names or ([current] if current and current not in _IGNORED_DATABASE_VALUES else [SELECT_DATABASE_LABEL])
         self.database.configure(values=values)
-        if current and current in values:
+        if current == ALL_DATABASES_LABEL and ALL_DATABASES_LABEL in values:
+            self.database.set(ALL_DATABASES_LABEL)
+        elif current and current not in _IGNORED_DATABASE_VALUES and current in values:
             self.database.set(current)
         elif self.connection and self.connection.database and self.connection.database in values:
             self.database.set(self.connection.database)
         elif names:
             self.database.set(names[0])
+        elif ALL_DATABASES_LABEL in values:
+            self.database.set(ALL_DATABASES_LABEL)
+        else:
+            self.database.set(SELECT_DATABASE_LABEL)
         self._update_command_preview()
 
     def _sync_source_fields(self) -> None:
         dest = self._selected_destination()
         ssh_on = self._ssh_available()
+        is_mssql = self._is_mssql_session()
 
         if dest != "Remote Linux Server" and self._other_ssh_connected:
             self._reset_other_ssh_state()
@@ -1124,26 +1359,55 @@ class RestoreView(BaseView):
         self.connected_frame.grid_remove()
         self.other_frame.grid_remove()
 
-        if dest == "Local Server":
+        # Native SQL Server restore reads a .bak/.trn path on the SQL Server machine.
+        if is_mssql:
+            if dest != "Local Server":
+                self.destination_seg.set("Local Server")
+                dest = "Local Server"
+            self.destination_seg.configure(state="disabled")
             self.local_frame.grid(row=8, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
             self.destination_hint.configure(
-                text="Pick a backup file or folder on this PC (Local Server)."
+                text="SQL Server restores from a .bak / .trn path on the SQL Server machine (not over SSH)."
             )
-        elif dest == "Linux Server":
-            self.connected_frame.grid(row=9, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
-            if ssh_on:
-                self.destination_hint.configure(
-                    text="Restore from a backup on the Linux server linked to this connection."
+            if hasattr(self, "local_hint"):
+                self.local_hint.configure(
+                    text=(
+                        "Type the full path as SQL Server sees it (e.g. C:\\Backup\\ProdDB.bak). "
+                        "Browse File only when SQL Server runs on this PC."
+                    )
                 )
-            else:
-                self.destination_hint.configure(
-                    text="Enable SSH on the connection to browse the linked Linux server."
+            if hasattr(self, "local_source_entry"):
+                self.local_source_entry.configure(
+                    placeholder_text="Path on the SQL Server machine, e.g. C:\\Backup\\ProdDB.bak"
                 )
         else:
-            self.other_frame.grid(row=10, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
-            self.destination_hint.configure(
-                text="Restore from a backup on a remote Linux server (enter SSH details below)."
-            )
+            self.destination_seg.configure(state="normal")
+            if hasattr(self, "local_hint"):
+                self.local_hint.configure(text="Browse or type a backup file/folder on this PC.")
+            if hasattr(self, "local_source_entry"):
+                self.local_source_entry.configure(
+                    placeholder_text="File or folder path on this PC"
+                )
+            if dest == "Local Server":
+                self.local_frame.grid(row=8, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+                self.destination_hint.configure(
+                    text="Pick a backup file or folder on this PC (Local Server)."
+                )
+            elif dest == "Linux Server":
+                self.connected_frame.grid(row=9, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+                if ssh_on:
+                    self.destination_hint.configure(
+                        text="Restore from a backup on the Linux server linked to this connection."
+                    )
+                else:
+                    self.destination_hint.configure(
+                        text="Enable SSH on the connection to browse the linked Linux server."
+                    )
+            else:
+                self.other_frame.grid(row=10, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
+                self.destination_hint.configure(
+                    text="Restore from a backup on a remote Linux server (enter SSH details below)."
+                )
 
         connected_on = dest == "Linux Server" and ssh_on
         other_remote = dest == "Remote Linux Server"
@@ -1182,10 +1446,19 @@ class RestoreView(BaseView):
         self._sync_category_controls()
         self._sync_source_fields()
         is_mongo = self._is_mongodb_session()
+        is_mssql = self._is_mssql_session()
         scope = self._selected_scope() if is_mongo else None
         server_on = self._is_server_restore()
 
+        if hasattr(self, "mssql_frame"):
+            if is_mssql:
+                self.mssql_frame.grid()
+            else:
+                self.mssql_frame.grid_remove()
+
         if is_mongo:
+            if hasattr(self, "mssql_frame"):
+                self.mssql_frame.grid_remove()
             self.scope_label.grid()
             self.scope_col.grid()
             self.restore_scope.configure(state="normal")
@@ -1204,6 +1477,7 @@ class RestoreView(BaseView):
                     text="Select the target database from the list on this server."
                 )
                 if scope in (MongoRestoreScope.SPECIFIC_DATABASE, MongoRestoreScope.SINGLE_COLLECTION):
+                    self.drop_cb.configure(text="Drop existing collections before restore (--drop)")
                     self.drop_cb.grid()
                 else:
                     self.drop_cb.grid_remove()
@@ -1217,6 +1491,20 @@ class RestoreView(BaseView):
             else:
                 self.gzip_cb.grid_remove()
             self.remote_binary.configure(state="normal" if server_on else "disabled")
+        elif is_mssql:
+            self.scope_label.grid_remove()
+            self.scope_col.grid_remove()
+            self.restore_scope.configure(state="disabled")
+            self.remote_binary_frame.grid_remove()
+            self.collection_frame.grid_remove()
+            self.gzip_cb.grid_remove()
+            self.drop_cb.grid_remove()
+            self.drop_var.set(False)
+            self.database.configure(state="normal")
+            self.database_hint.configure(
+                text="Select an existing target database, or type a new name under Restore as."
+            )
+            self.database_hint.pack(anchor="w", pady=(6, 0))
         else:
             self.scope_label.grid_remove()
             self.scope_col.grid_remove()
@@ -1225,9 +1513,29 @@ class RestoreView(BaseView):
             self.collection_frame.grid_remove()
             self.gzip_cb.grid_remove()
             self.database.configure(state="normal")
-            self.database_hint.configure(
-                text="Select the target database from the list on this server."
-            )
+            if self._wants_all_postgresql_databases():
+                self.drop_cb.grid_remove()
+                self.drop_var.set(False)
+                self.database_hint.configure(
+                    text=(
+                        "Restores a pg_dumpall Plain SQL file into every database on this server. "
+                        "Use a .sql cluster backup (not a single-database .dump)."
+                    )
+                )
+            else:
+                self.drop_cb.configure(text="Drop existing collections before restore (--drop)")
+                self.drop_cb.grid()
+                if self._pg_logical_all_databases_enabled():
+                    self.database_hint.configure(
+                        text=(
+                            "Select one target database, or All databases to restore a "
+                            "pg_dumpall (.sql) cluster backup."
+                        )
+                    )
+                else:
+                    self.database_hint.configure(
+                        text="Select the target database from the list on this server."
+                    )
             self.database_hint.pack(anchor="w", pady=(6, 0))
 
     def _selected_method_value(self) -> str:
@@ -1286,7 +1594,31 @@ class RestoreView(BaseView):
             if not backup_path:
                 raise ValueError("Select a backup file or folder on the Remote Linux Server.")
 
+        is_mssql = self._is_mssql_session()
+        if is_mssql and source_type != RestoreSourceType.LOCAL:
+            raise ValueError(
+                "SQL Server native restore uses a .bak / .trn path on the SQL Server machine. "
+                "Enter that path in the backup path field."
+            )
         db_name = self._restore_database_name()
+        wants_pg_all = self._wants_all_postgresql_databases()
+        if is_mssql and not db_name:
+            raise ValueError("Select or type the SQL Server database to restore into.")
+        if is_mssql and not backup_path:
+            raise ValueError("Enter the .bak or .trn path as the SQL Server machine sees it.")
+        if (
+            self._pg_logical_all_databases_enabled()
+            and not wants_pg_all
+            and not db_name
+        ):
+            raise ValueError("Select a PostgreSQL database, or All databases for a pg_dumpall restore.")
+        if wants_pg_all:
+            lowered = backup_path.lower().replace("\\", "/")
+            if lowered.endswith((".dump", ".backup", ".tar")) or lowered.rstrip("/").endswith(".dir"):
+                raise ValueError(
+                    "All databases restore needs a plain SQL pg_dumpall file (.sql), "
+                    "not a custom/tar/directory pg_dump backup."
+                )
         scope = self._selected_scope() if self._is_mongodb_session() else None
         collection = self.collection.get().strip() or None
         if scope != MongoRestoreScope.SINGLE_COLLECTION:
@@ -1295,27 +1627,37 @@ class RestoreView(BaseView):
             profile=self.get_active_profile(),
             db_type=self._active_db_type(),
             backup_path=backup_path,
-            database=db_name if scope != MongoRestoreScope.ALL_DATABASES else None,
+            database=(
+                None
+                if wants_pg_all or scope == MongoRestoreScope.ALL_DATABASES
+                else db_name
+            ),
             collection=collection,
             mongo_restore_scope=scope,
+            pg_restore_all_databases=wants_pg_all,
             gzip_archive=self.gzip_var.get(),
             validate_backup=self.validate_var.get(),
             restore_source=source_type,
             restore_target=restore_target,
-            use_remote_exec=server_restore,
-            remote_binary_path=self.remote_binary.get().strip() or None,
-            remote_source_dir=remote_source,
-            external_ssh_host=external_host,
-            external_ssh_port=external_port,
-            external_ssh_username=external_user,
-            external_ssh_password=external_password,
-            drop_existing=self.drop_var.get(),
+            use_remote_exec=False if is_mssql else server_restore,
+            remote_binary_path=None if is_mssql else (self.remote_binary.get().strip() or None),
+            remote_source_dir=None if is_mssql else remote_source,
+            external_ssh_host=None if is_mssql else external_host,
+            external_ssh_port=22 if is_mssql else external_port,
+            external_ssh_username=None if is_mssql else external_user,
+            external_ssh_password=None if is_mssql else external_password,
+            drop_existing=False if is_mssql else self.drop_var.get(),
+            mssql_replace=bool(self.mssql_replace_var.get()) if is_mssql else False,
+            mssql_norecovery=bool(self.mssql_norecovery_var.get()) if is_mssql else False,
+            mssql_stopat=(self.mssql_stopat_entry.get().strip() or None) if is_mssql else None,
         )
 
     def _update_command_preview(self) -> None:
         try:
             dest = self._selected_destination()
-            if dest == "Local Server" and not self.local_source_entry.get().strip():
+            if self._is_mssql_session() and not self.local_source_entry.get().strip():
+                preview = "Enter the .bak or .trn path as the SQL Server machine sees it."
+            elif dest == "Local Server" and not self.local_source_entry.get().strip():
                 preview = "Select or type a Local Server backup file or folder path."
             elif dest == "Linux Server":
                 if not self._ssh_available():

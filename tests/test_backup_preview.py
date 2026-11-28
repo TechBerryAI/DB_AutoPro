@@ -39,7 +39,7 @@ def test_describe_backup_command_shows_remote_pg_dump_over_ssh():
     assert "ssh ubuntu@192.168.1.57" in preview
     assert "pg_dump -h 127.0.0.1 -p 5432" in preview
     assert "--format=custom" in preview
-    assert "-f /tmp/<output.dump>" in preview
+    assert "-f /tmp/postgresql_postgres_full_<timestamp>.dump" in preview
     assert "-f -" not in preview
     assert "cannot stream to stdout" in preview
     assert "SSH tunnel" not in preview
@@ -65,8 +65,9 @@ def test_describe_backup_command_pg_plain_sql_format():
         preview = describe_backup_command(request)
 
     assert "--format=plain" in preview
-    assert "<output.sql>" in preview
+    assert "postgresql_labdb_full_<timestamp>.sql" in preview
     assert "--format=custom" not in preview
+    assert "--inserts" not in preview
 
 
 def test_describe_backup_command_pg_plain_sql_over_ssh_still_streams():
@@ -120,7 +121,7 @@ def test_describe_backup_command_pg_tar_format():
         preview = describe_backup_command(request)
 
     assert "--format=tar" in preview
-    assert "<output.tar>" in preview
+    assert "postgresql_labdb_full_<timestamp>.tar" in preview
 
 
 def test_describe_backup_command_pg_directory_format():
@@ -143,7 +144,8 @@ def test_describe_backup_command_pg_directory_format():
         preview = describe_backup_command(request)
 
     assert "--format=directory" in preview
-    assert "<output_dir>" in preview
+    assert "postgresql_labdb_full_<timestamp>" in preview
+    assert ".sql" not in preview.split("-f ", 1)[-1]
 
 
 def test_describe_backup_command_pg_selected_tables_scope():
@@ -192,7 +194,7 @@ def test_describe_backup_command_legacy_sql_extension_maps_to_plain():
         preview = describe_backup_command(request)
 
     assert "--format=plain" in preview
-    assert "<output.sql>" in preview
+    assert "postgresql_labdb_full_<timestamp>.sql" in preview
 
 
 def test_describe_backup_command_direct_connection_no_tunnel_note():
@@ -214,6 +216,63 @@ def test_describe_backup_command_direct_connection_no_tunnel_note():
 
     assert "pg_dump -h 192.168.1.57 -p 5432" in preview
     assert "SSH tunnel" not in preview
+
+
+def test_describe_backup_command_pg_dumpall_all_databases():
+    conn = ConnectionInfo(
+        host="192.168.1.57",
+        port=5432,
+        database="postgres",
+        username="postgres",
+        password="secret",
+    )
+    request = BackupRequest(
+        profile="default",
+        db_type=DatabaseType.POSTGRESQL,
+        method=BackupMethod.PG_DUMPALL,
+        backup_mode=BackupMode.FULL,
+        database=None,
+    )
+    with patch("backend.services.backup_catalog.resolve_connection", return_value=conn):
+        preview = describe_backup_command(request)
+
+    assert "pg_dumpall -h 192.168.1.57 -p 5432" in preview
+    assert "-f all_db_backup_<timestamp>.sql" in preview
+    assert "pg_dump -h" not in preview
+
+
+def test_describe_backup_command_pg_dumpall_remote_exec_peer_style():
+    """Server-side cluster backup preview matches sudo -u postgres pg_dumpall -f ..."""
+    conn = ConnectionInfo(
+        host="192.168.1.159",
+        port=5432,
+        database="postgres",
+        username="postgres",
+        password="secret",
+        extra_options={
+            "ssh_enabled": True,
+            "ssh_host": "192.168.1.159",
+            "linux_username": "root",
+            "db_host": "192.168.1.159",
+            "db_port": 5432,
+        },
+    )
+    request = BackupRequest(
+        profile="default",
+        db_type=DatabaseType.POSTGRESQL,
+        method=BackupMethod.PG_DUMPALL,
+        backup_mode=BackupMode.FULL,
+        database=None,
+        use_remote_exec=True,
+        remote_output_dir="/mnt/backup",
+    )
+    with patch("backend.services.backup_catalog.resolve_connection", return_value=conn):
+        preview = describe_backup_command(request)
+
+    assert "sudo -u postgres pg_dumpall -f /mnt/backup/all_db_backup_<timestamp>.sql" in preview
+    assert "pg_dump " not in preview.replace("pg_dumpall", "")
+    assert "Entire PostgreSQL Cluster" in preview
+    assert "--format=custom" not in preview
 
 
 def test_is_pg_custom_dump_detects_archive(tmp_path):

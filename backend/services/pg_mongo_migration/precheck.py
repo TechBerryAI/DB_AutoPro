@@ -46,6 +46,39 @@ class PgMongoPrecheck:
     target_server_id: str = ""
     dest_will_create: bool = False
     engine: str = "postgresql_to_mongodb"
+    # Other source engines (for example MySQL) reuse this report and copy engine.
+    source_label: str = "PostgreSQL"
+    document_builder: object = None
+
+
+@dataclass(frozen=True)
+class MongoSourceProfile:
+    """How a source engine plugs into the MongoDB precheck."""
+
+    label: str
+    engine: str
+    identity_sql: str
+    version_ok: object  # callable(version_text) -> bool
+    list_tables: object  # callable(source_query) -> list[str]
+    load_collection: object  # callable(source_query, name) -> CollectionSpec
+    tables_word: str = "tables"
+    require_database: bool = False
+    document_builder: object = None  # callable(spec, row) -> dict
+
+
+def _pg_tables(source_query) -> list[str]:
+    return [str(row.get("table_name")) for row in source_query(PUBLIC_TABLES_SQL)]
+
+
+POSTGRESQL_SOURCE = MongoSourceProfile(
+    label="PostgreSQL",
+    engine="postgresql_to_mongodb",
+    identity_sql=SOURCE_IDENTITY_SQL,
+    version_ok=lambda version: "postgresql" in version.lower(),
+    list_tables=_pg_tables,
+    load_collection=load_collection,
+    tables_word="public tables",
+)
 
 
 def assess_pg_mongo(
@@ -62,8 +95,15 @@ def assess_pg_mongo(
     batch_size: int,
     statement_timeout_ms: int,
     expected_database: str | None = None,
+    source: "MongoSourceProfile | None" = None,
 ) -> PgMongoPrecheck:
-    report = PgMongoPrecheck(ready=False)
+    profile = source or POSTGRESQL_SOURCE
+    report = PgMongoPrecheck(
+        ready=False,
+        engine=profile.engine,
+        source_label=profile.label,
+        document_builder=profile.document_builder,
+    )
     if scope not in SCOPES:
         return _stop(report, "scope", f"Migration scope {scope} is not supported.")
     if strategy not in {STRATEGY_SKIP, STRATEGY_FAIL, STRATEGY_REPLACE}:
@@ -77,15 +117,17 @@ def assess_pg_mongo(
     report.checks.append(Check("scope", "pass", f"Scope is {scope}."))
 
     try:
-        source_rows = source_query(SOURCE_IDENTITY_SQL)
+        source_rows = source_query(profile.identity_sql)
     except Exception as exc:
         return _stop(report, "source_identity", f"Source identity could not be read ({exc})")
     source_version = str((source_rows or [{}])[0].get("version") or "")
-    if "postgresql" not in source_version.lower():
-        return _stop(report, "source_type", "The source connection is not PostgreSQL. No schema or data was copied.")
+    if not profile.version_ok(source_version):
+        return _stop(report, "source_type", f"The source connection is not {profile.label}. No schema or data was copied.")
     report.source_version = source_version
     report.source_database = str((source_rows or [{}])[0].get("database_name") or "")
-    report.checks.append(Check("source_identity", "pass", f"PostgreSQL database {report.source_database}."))
+    if not report.source_database and profile.require_database:
+        return _stop(report, "source_identity", f"No {profile.label} database is selected on the source connection. Nothing was copied.")
+    report.checks.append(Check("source_identity", "pass", f"{profile.label} database {report.source_database}."))
 
     wanted = (expected_database or "").strip()
     name_error = destination_name_error(wanted, "mongodb") if wanted else "Enter the MongoDB destination database name."
@@ -114,19 +156,19 @@ def assess_pg_mongo(
         )
 
     try:
-        available = [str(row.get("table_name")) for row in source_query(PUBLIC_TABLES_SQL)]
+        available = profile.list_tables(source_query)
     except Exception as exc:
         return _stop(report, "tables", f"Source tables could not be read ({exc})")
     chosen = selected_tables or available
     missing = [name for name in chosen if name not in available]
     if missing:
-        return _stop(report, "tables", "Selected tables are not public tables: " + ", ".join(missing))
+        return _stop(report, "tables", f"Selected tables are not {profile.tables_word}: " + ", ".join(missing))
     if not chosen:
-        return _stop(report, "tables", "The source has no public tables to migrate.")
+        return _stop(report, "tables", f"The source has no {profile.tables_word} to migrate.")
 
     specs: list[CollectionSpec] = []
     for name in chosen:
-        spec = load_collection(source_query, name)
+        spec = profile.load_collection(source_query, name)
         if spec.blocked:
             return _stop(report, "mapping", spec.blocked + " Nothing was copied.")
         specs.append(spec)
@@ -151,6 +193,19 @@ def assess_pg_mongo(
     elif report.conflicts and strategy == STRATEGY_REPLACE and not confirm_replace:
         return _stop(report, "conflicts", "Replacing existing MongoDB collections requires explicit confirmation. Nothing was dropped.")
     elif report.conflicts and strategy == STRATEGY_SKIP:
+        # Skipping every selected collection writes nothing — MongoDB will look empty/unchanged.
+        if scope != SCOPE_DATA and set(report.conflicts) >= set(report.tables):
+            return _stop(
+                report,
+                "conflicts",
+                "Every selected collection already exists on MongoDB and Conflicts is "
+                "'Skip existing'. Nothing would be copied, so the destination would not "
+                "show new data. Choose 'Replace existing tables' and confirm replace, "
+                "or enter a new Destination copy name, then Validate again. Existing "
+                "collections that would be left unchanged: "
+                + ", ".join(report.conflicts)
+                + ".",
+            )
         report.checks.append(Check("conflicts", "warning", "Existing MongoDB collections will be left unchanged: " + ", ".join(report.conflicts)))
     elif report.conflicts:
         report.checks.append(Check("conflicts", "warning", "Existing MongoDB collections will be dropped and rewritten because that was explicitly confirmed: " + ", ".join(report.conflicts)))

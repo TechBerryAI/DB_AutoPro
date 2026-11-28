@@ -51,6 +51,13 @@ class PgDumpFormat(str, Enum):
     DIRECTORY = "directory"
 
 
+class PgDataExportMethod(str, Enum):
+    """How Plain SQL pg_dump emits table data (COPY is the PostgreSQL default)."""
+
+    COPY = "copy"
+    INSERT = "insert"
+
+
 class MySQLBackupScope(str, Enum):
     ENTIRE_DATABASE = "entire_database"
     SELECTED_TABLES = "selected_tables"
@@ -131,14 +138,15 @@ def backup_modes_for(
         if db_type == DatabaseType.POSTGRESQL:
             return [BackupMode.FULL, BackupMode.INCREMENTAL]
         if db_type == DatabaseType.MSSQL:
-            return [BackupMode.FULL, BackupMode.DIFFERENTIAL]
+            # INCREMENTAL = transaction log backup for SQL Server.
+            return [BackupMode.FULL, BackupMode.DIFFERENTIAL, BackupMode.INCREMENTAL]
         return [BackupMode.FULL]
     if db_type == DatabaseType.POSTGRESQL:
         return [BackupMode.FULL, BackupMode.INCREMENTAL, BackupMode.DIFFERENTIAL]
     if db_type == DatabaseType.MYSQL:
         return [BackupMode.FULL, BackupMode.INCREMENTAL]
     if db_type == DatabaseType.MSSQL:
-        return [BackupMode.FULL, BackupMode.DIFFERENTIAL]
+        return [BackupMode.FULL, BackupMode.DIFFERENTIAL, BackupMode.INCREMENTAL]
     if db_type == DatabaseType.ORACLE:
         return [BackupMode.FULL, BackupMode.INCREMENTAL]
     return [BackupMode.FULL]
@@ -192,6 +200,8 @@ class BackupRequest(BaseModel):
     # Legacy aliases still accepted via pg_file_extension: sql→plain, dump→custom.
     pg_dump_format: PgDumpFormat | None = None
     pg_file_extension: str | None = None
+    # Plain SQL data style: copy (default COPY statements) or insert (--inserts).
+    pg_data_export_method: PgDataExportMethod | None = None
     pg_backup_scope: PgBackupScope | None = None
     pg_scope_targets: list[str] = Field(default_factory=list)
     pg_advanced_args: str | None = None
@@ -199,6 +209,11 @@ class BackupRequest(BaseModel):
     mysql_dump_format: MySQLDumpFormat | None = None
     mysql_backup_scope: MySQLBackupScope | None = None
     mysql_scope_targets: list[str] = Field(default_factory=list)
+    # SQL Server native BACKUP DATABASE / BACKUP LOG options
+    mssql_compression: bool = False
+    mssql_checksum: bool = True
+    mssql_verify: bool = True
+    mssql_copy_only: bool = False
 
 
 class RestoreRequest(BaseModel):
@@ -208,6 +223,8 @@ class RestoreRequest(BaseModel):
     database: str | None = None
     collection: str | None = None
     mongo_restore_scope: MongoRestoreScope | None = None
+    # PostgreSQL: restore a pg_dumpall Plain SQL file into every database on the server.
+    pg_restore_all_databases: bool = False
     gzip_archive: bool = False
     validate_backup: bool = True
     restore_source: RestoreSourceType = RestoreSourceType.LOCAL
@@ -220,6 +237,10 @@ class RestoreRequest(BaseModel):
     external_ssh_username: str | None = None
     external_ssh_password: str | None = None
     drop_existing: bool = False
+    # SQL Server native RESTORE options
+    mssql_replace: bool = False
+    mssql_norecovery: bool = False
+    mssql_stopat: str | None = None
 
 
 class PatchRequest(BaseModel):

@@ -34,7 +34,9 @@ class PgMongoPlan:
 
 def build_pg_mongo_plan(precheck: PgMongoPrecheck, *, scope: str, strategy: str, batch_size: int, statement_timeout_ms: int) -> PgMongoPlan:
     lines = [f"[{item.status}] {item.code}: {item.summary}" for item in precheck.checks]
-    lines.append("Engine: PostgreSQL to MongoDB. Each public table becomes a collection of documents.")
+    source = precheck.source_label or "PostgreSQL"
+    table_word = "public table" if source == "PostgreSQL" else "table"
+    lines.append(f"Engine: {source} to MongoDB. Each {table_word} becomes a collection of documents.")
     if not precheck.ready:
         lines.append("The migration is blocked. Nothing will be copied.")
         if precheck.stop_reason:
@@ -82,6 +84,8 @@ def start_pg_mongo_migration(
         cancel=cancel or threading.Event(),
         migration_id=str(uuid.uuid4()),
         on_progress=on_progress,
+        source_label=precheck.source_label or "PostgreSQL",
+        document_builder=precheck.document_builder,
     )
     guidance = RECOVERY_GUIDANCE.get(result.status, "")
     if guidance and guidance not in result.summary:

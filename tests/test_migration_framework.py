@@ -41,7 +41,14 @@ def test_only_implemented_pairs_are_registered():
     assert SOURCE_TYPES == source_types()
     assert "mysql" in source_types() and "mongodb" in source_types() and "mssql" in source_types() and "oracle" in source_types()
     assert target_types_for("postgresql") == ("postgresql", "mysql", "mssql", "oracle", "mongodb")
-    assert target_types_for("mysql") == ("postgresql",)
+    assert target_types_for("mysql") == ("postgresql", "mssql", "oracle", "mongodb")
+    assert target_types_for("mssql") == ("postgresql", "mysql", "oracle", "mongodb")
+    assert pair_capability("mysql", "mssql").engine == "mysql_to_mssql"
+    assert pair_capability("mysql", "oracle").engine == "mysql_to_oracle"
+    assert pair_capability("mysql", "mongodb").engine == "mysql_to_mongodb"
+    assert pair_capability("mssql", "mysql").engine == "mssql_to_mysql"
+    assert pair_capability("mssql", "oracle").engine == "mssql_to_oracle"
+    assert pair_capability("mssql", "mongodb").engine == "mssql_to_mongodb"
     assert target_types_for("mongodb") == ("postgresql",)
     assert target_types_for("oracle") == ("postgresql",)
     assert TARGET_TYPES == ("postgresql", "mysql", "mssql", "oracle", "mongodb")
@@ -70,12 +77,12 @@ def test_pair_capability_reports_limitations():
 
 
 def test_unsupported_pairs_are_blocked_with_an_explanation():
-    mysql_source = unsupported_pair_reason("mysql", "oracle")
+    assert unsupported_pair_reason("mssql", "oracle") is None
+    assert unsupported_pair_reason("mssql", "mysql") is None
+    assert unsupported_pair_reason("mssql", "mongodb") is None
     mongo = unsupported_pair_reason("mongodb", "mongodb")
     redis = unsupported_pair_reason("redis", "postgresql")
     oracle = unsupported_pair_reason("oracle", "mssql")
-    assert mysql_source and "not implemented" in mysql_source
-    assert "No schema or data was copied." in mysql_source
     assert unsupported_pair_reason("mysql", "postgresql") is None
     assert mongo and "MongoDB" in mongo and "not treated as a relational" in mongo
     assert redis and "Redis keys are not mapped" in redis
@@ -225,6 +232,10 @@ def test_destination_copy_is_named_from_the_source_and_not_a_saved_default():
     assert destination_name_error("app_copy", "mssql") is None
     assert destination_name_error("master", "mssql") is not None
     assert destination_name_error("orclpdb1", "oracle") is None
+    assert destination_name_error("postgres", "oracle") is not None
+    # Never map a PostgreSQL source DB name into Oracle service/SID.
+    assert destination_copy_name("company_db", "oracle") == ""
+    assert destination_copy_name("sales-app", "oracle") == ""
     assert destination_copy_name("sales-app", "mongodb") == "sales_app"
     assert destination_copy_name("admin", "mongodb") == "admin_copy"
     assert destination_name_error("shop_copy", "mongodb") is None

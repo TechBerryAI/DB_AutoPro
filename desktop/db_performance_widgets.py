@@ -20,16 +20,17 @@ def _multi_line_chart(
 ) -> Callable[[list[dict] | None, str | None], None]:
     chart_shell = ctk.CTkFrame(
         parent,
-        fg_color=theme.c("bg_elevated"),
-        corner_radius=theme.radius("sm"),
-        border_width=0,
+        fg_color=theme.c("surface"),
+        corner_radius=0,
+        border_width=1,
+        border_color=theme.c("border_group"),
     )
     chart_shell.pack(fill="both", expand=True)
 
     canvas = tk.Canvas(
         chart_shell,
         height=height,
-        bg=theme.c("bg_elevated"),
+        bg=theme.c("surface"),
         highlightthickness=0,
         borderwidth=0,
     )
@@ -118,36 +119,36 @@ def build_database_performance_section(
     shell = ctk.CTkFrame(
         parent,
         fg_color=theme.c("surface"),
-        corner_radius=theme.radius("md"),
+        corner_radius=0,
         border_width=1,
-        border_color=theme.c("border"),
+        border_color=theme.c("border_group"),
     )
-    shell.pack(fill="both", expand=True, pady=(0, 10))
+    shell.pack(fill="both", expand=True, pady=(0, 8))
     body = ctk.CTkFrame(shell, fg_color="transparent")
-    body.pack(fill="both", expand=True, padx=18, pady=16)
+    body.pack(fill="both", expand=True, padx=10, pady=8)
 
     header = ctk.CTkFrame(body, fg_color="transparent")
-    header.pack(fill="x", pady=(0, 14))
+    header.pack(fill="x", pady=(0, 8))
     ctk.CTkLabel(
         header,
-        text="DATABASE PERFORMANCE ANALYTICS",
-        font=font(theme, 13, weight="bold"),
-        text_color=theme.c("text_primary"),
+        text="Database Performance Analytics",
+        font=theme.font(10, weight="bold"),
+        text_color=theme.c("text_heading"),
         anchor="w",
     ).pack(side="left")
     if on_view_all:
         view_all = ctk.CTkLabel(
             header,
-            text="View all →",
-            font=font(theme, 12),
-            text_color=theme.c("primary"),
+            text="View all",
+            font=theme.font(9),
+            text_color=theme.c("text_link"),
             cursor="hand2",
         )
         view_all.pack(side="right")
         view_all.bind("<Button-1>", lambda _e: on_view_all())
 
     metrics = ctk.CTkFrame(body, fg_color="transparent")
-    metrics.pack(fill="x", pady=(0, 14))
+    metrics.pack(fill="x", pady=(0, 8))
     for col in range(4):
         metrics.grid_columnconfigure(col, weight=1, uniform="perfkpi")
 
@@ -165,7 +166,7 @@ def build_database_performance_section(
         val = ctk.CTkLabel(
             cell,
             text="—",
-            font=font(theme, 22, weight="bold"),
+            font=theme.font(16, weight="bold"),
             text_color=theme.c("text_primary"),
             anchor="w",
         )
@@ -173,7 +174,7 @@ def build_database_performance_section(
         ctk.CTkLabel(
             cell,
             text=label,
-            font=font(theme, 11),
+            font=theme.font(9),
             text_color=theme.c("text_secondary"),
             anchor="w",
         ).pack(anchor="w")

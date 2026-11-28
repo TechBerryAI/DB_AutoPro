@@ -15,6 +15,7 @@ from desktop.connection_store import (
     load_saved_servers,
     load_servers_from_path,
     migrate_servers_file,
+    remove_server,
     save_servers,
 )
 from desktop.windows_dpapi import CredentialProtectionError, protect_bytes, unprotect_bytes
@@ -270,3 +271,40 @@ def test_missing_file_is_not_created(tmp_path):
         migrate_servers_file(missing)
 
     assert not missing.exists()
+
+
+def test_remove_server_persists_and_does_not_reappear(tmp_path, monkeypatch):
+    """Object Explorer Remove Connection must delete the profile from disk."""
+    path = tmp_path / "saved_servers.json"
+    monkeypatch.setattr("desktop.connection_store.STORE_PATH", path)
+    keep = SavedServer(
+        name="keep-me",
+        db_type="postgresql",
+        host="10.0.0.1",
+        port=5432,
+        username="postgres",
+        password="fake-keep",
+        database="postgres",
+        owner_username="ganesh",
+    )
+    drop = SavedServer(
+        name="drop-me",
+        db_type="mysql",
+        host="10.0.0.2",
+        port=3306,
+        username="root",
+        password="fake-drop",
+        database="mysql",
+        owner_username="ganesh",
+    )
+    save_servers([keep, drop], path=path)
+
+    assert remove_server("drop-me", "ganesh") is True
+    remaining = load_saved_servers("ganesh")
+    names = {server.name for server in remaining}
+    assert "drop-me" not in names
+    assert "keep-me" in names
+    assert remove_server("drop-me", "ganesh") is False
+    # Reload from disk again — removed profile must stay gone.
+    again = load_servers_from_path(path)
+    assert {server.name for server in again} == {"keep-me"}

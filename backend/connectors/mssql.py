@@ -28,7 +28,7 @@ class MSSQLConnector(BaseConnector):
         ]
         return [name for name in preferred if name in installed] or preferred[:2]
 
-    def _connect(self) -> Any:
+    def _connect(self, database: str | None = None, autocommit: bool = False) -> Any:
         try:
             import pyodbc
 
@@ -37,18 +37,19 @@ class MSSQLConnector(BaseConnector):
             # Driver 18 defaults Encrypt=yes; LAN / SSH targets often have no TLS.
             encrypt = "no" if via_ssh else "optional"
             last_error: Exception | None = None
+            target_db = database if database is not None else self.config.database
             for driver in self._driver_candidates():
                 conn_str = (
                     f"DRIVER={{{driver}}};"
                     f"SERVER={self.config.host},{self.config.port};"
-                    f"DATABASE={self.config.database};"
+                    f"DATABASE={target_db};"
                     f"UID={self.config.username};"
                     f"PWD={self.config.password};"
                     f"Encrypt={encrypt};"
                     "TrustServerCertificate=yes;"
                 )
                 try:
-                    return pyodbc.connect(conn_str, timeout=10)
+                    return pyodbc.connect(conn_str, timeout=10, autocommit=autocommit)
                 except Exception as exc:
                     last_error = exc
             raise ConnectorError(f"MSSQL connection failed: {last_error}") from last_error
@@ -100,6 +101,10 @@ class MSSQLConnector(BaseConnector):
     def open_connection(self) -> Any:
         """Open one SQL Server connection. The caller closes it."""
         return self._connect()
+
+    def open_admin_connection(self, database: str = "master") -> Any:
+        """Open an autocommit connection for BACKUP / RESTORE (they cannot run in a transaction)."""
+        return self._connect(database=database, autocommit=True)
 
     def get_version(self) -> str:
         rows = self.execute_query("SELECT @@VERSION AS version")

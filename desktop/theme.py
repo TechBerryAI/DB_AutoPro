@@ -13,180 +13,283 @@ THEME_PREF_PATH = DATA_DIR / "ui_preferences.json"
 # Logo-navy CustomTkinter theme — one button/control accent across the app.
 _CTK_NAVY_THEME = str(Path(__file__).resolve().parent / "assets" / "ctk_theme_navy.json")
 
-RADIUS = {"sm": 6, "md": 8, "lg": 10, "xl": 12, "pill": 999}
+# Classic Windows 10: square controls only (CustomTkinter may still need tiny radii ≤2).
+RADIUS = {"sm": 0, "md": 0, "lg": 0, "xl": 0, "pill": 0, "dialog": 2}
 
 # Shared shell chrome sizes (CustomTkinter — not CSS, but one source of truth).
-FOOTER_HEIGHT = 36
-CONTENT_BOTTOM_INSET = FOOTER_HEIGHT + 16  # scroll content clears the fixed status bar
+FOOTER_HEIGHT = 28
+CONTENT_BOTTOM_INSET = FOOTER_HEIGHT + 8  # scroll content clears the fixed status bar
 
-# 4/8-based spacing scale, in pixels — use via ThemeManager.spacing(key) instead of a
-# literal padx/pady number, so a future spacing change is a one-line edit here.
-SPACING = {"xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "xxl": 32}
+# Dense Windows 10 spacing on a 4px grid.
+SPACING = {"xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 20, "xxl": 24}
 
-# (size, weight) pairs for every text role in the app — use via ThemeManager.type_scale(key)
-# together with ThemeManager.font(), e.g. theme.font(*theme.type_scale("section")).
+# Control sizes (Windows standard).
+CONTROL_HEIGHT = 23
+BUTTON_MIN_WIDTH = 75
+BUTTON_HEIGHT = 23
+ENTRY_HEIGHT = 23
+ROW_HEIGHT = 22
+SCROLLBAR_WIDTH = 17
+
+# (size, weight) — Segoe UI roles for Windows 10 density.
 TYPE_SCALE = {
-    "page_title": (22, "bold"),
-    "section": (15, "bold"),
-    "card_title": (12, "bold"),
-    "body": (13, "normal"),
-    "label": (12, "normal"),
-    "metadata": (11, "normal"),
-    "kpi_value": (22, "bold"),
-    "monospace": (12, "normal"),
-    "error": (12, "normal"),
+    "page_title": (16, "bold"),
+    "section": (13, "bold"),
+    "card_title": (13, "bold"),
+    "body": (10, "normal"),
+    "label": (9, "normal"),
+    "metadata": (8, "normal"),
+    "kpi_value": (14, "bold"),
+    "monospace": (9, "normal"),
+    "error": (9, "normal"),
+    "status": (9, "normal"),
 }
 
-# Logo-navy primary actions; green reserved for status/success only.
+FONT_FAMILY = "Segoe UI"
+FONT_FALLBACKS = ("Segoe UI", "Tahoma", "Arial")
+MONO_FAMILY = "Consolas"
+
+# CTkFont sizes are pixels. Windows UI points at 96 DPI: 8pt=11px, 9pt=12px, 10pt=13px.
+_PT_TO_PX = {7: 9, 8: 11, 9: 12, 10: 13}
+
+
+def pt_to_px(size: int) -> int:
+    """Map small Windows point sizes to CTkFont pixels; larger values are already pixels."""
+    return _PT_TO_PX.get(int(size), int(size))
+
+
+def apply_default_font() -> None:
+    """Make every widget without an explicit font use Segoe UI 9pt (12px), not Roboto 13."""
+    try:
+        from customtkinter.windows.widgets.theme import ThemeManager as _CtkTheme
+
+        _CtkTheme.theme["CTkFont"]["family"] = FONT_FAMILY
+        _CtkTheme.theme["CTkFont"]["size"] = pt_to_px(9)
+        _CtkTheme.theme["CTkFont"]["weight"] = "normal"
+    except Exception:
+        pass
+
+# Classic Windows 10 Control Panel / MMC / Services palette.
+# Existing key names are preserved so views keep working; values match Win10.
 THEMES = {
-    "dark": {
-        "appearance_mode": "dark",
-        "color_theme": _CTK_NAVY_THEME,
-        "bg_app": "#080D0E",
-        "bg_sidebar": "#090E10",
-        "bg_content": "#080D0E",
-        "bg_card": "#101719",
-        "bg_card_hover": "#152022",
-        "bg_elevated": "#172124",
-        "bg_input": "#0C1214",
-        "bg_glass": "#101719",
-        "bg_list": "#0C1214",
-        "border": "#202D2F",
-        "border_subtle": "#1A2527",
-        "border_focus": "#111827",
-        "primary": "#111827",
-        "primary_hover": "#1E293B",
-        "primary_muted": "#1F2937",
-        "primary_glow": "#11182766",
-        "text_primary": "#E7F0EF",
-        "text_secondary": "#849695",
-        "text_muted": "#6B7C7B",
-        "text_on_primary": "#FFFFFF",
-        "success": "#21C98B",
-        "success_muted": "#0D2A22",
-        "warning": "#E6AA45",
-        "warning_muted": "#2E2410",
-        "error": "#EF6262",
-        "error_muted": "#2E1414",
-        "info": "#559BEB",
-        "info_muted": "#122033",
-        "neutral": "#849695",
-        "neutral_muted": "#172124",
-        "background": "#080D0E",
-        "surface": "#101719",
-        "surface_raised": "#172124",
-        "destructive_bg": "#2E1414",
-        "destructive_hover": "#3F1A1A",
-        "destructive_text": "#EF6262",
-        "accent": "#111827",
-        "accent_secondary": "#1E293B",
-        "metric_blue": "#559BEB",
-        "metric_blue_bg": "#122033",
-        "metric_purple": "#64748B",
-        "metric_purple_bg": "#1F2937",
-        "metric_green": "#21C98B",
-        "metric_green_bg": "#0D2A22",
-        "metric_red": "#EF6262",
-        "metric_red_bg": "#2E1414",
-        "metric_amber": "#E6AA45",
-        "metric_amber_bg": "#2E2410",
-        "nav_active_text": "#E7F0EF",
-        "nav_idle_text": "#849695",
-        "nav_indicator": "#111827",
-        "nav_active_bg": "#111827",
-        "log_info": "#849695",
-        "log_success": "#21C98B",
-        "log_warning": "#E6AA45",
-        "log_error": "#EF6262",
-        "terminal_bg": "#060A0B",
-        "sidebar_border": "#1A2527",
-        "sidebar_text_primary": "#E7F0EF",
-        "sidebar_text_secondary": "#849695",
-        "sidebar_text_muted": "#6B7C7B",
-        "sidebar_bg_card": "#101719",
-        "sidebar_bg_hover": "#152022",
-        "sidebar_bg_list": "#080D0E",
-        "sidebar_nav_active": "#111827",
-        "sidebar_nav_hover": "#1E293B",
-        "sidebar_nav_accent": "#111827",
-        "bg_primary": "#080D0E",
-        "bg_secondary": "#101719",
-        "bg_sidebar_legacy": "#090E10",
-    },
     "light": {
         "appearance_mode": "light",
         "color_theme": _CTK_NAVY_THEME,
-        # SSMS / VS light — cool gray chrome, white content, tool-window blue.
         "bg_app": "#F0F0F0",
         "bg_content": "#F0F0F0",
-        "bg_card": "#ffffff",
-        "bg_card_hover": "#E8E8E8",
-        "bg_elevated": "#F0F0F0",
-        "bg_input": "#ffffff",
-        "bg_glass": "#ffffff",
-        "bg_list": "#F5F5F5",
-        "border": "#A0A0A0",
-        "border_subtle": "#D4D4D4",
-        "border_focus": "#0078D4",
-        "primary": "#0078D4",
-        "primary_hover": "#106EBE",
-        "primary_muted": "#DEECF9",
-        "primary_glow": "#0078D422",
-        "text_primary": "#1E1E1E",
-        "text_secondary": "#44546A",
-        "text_muted": "#6B6B6B",
-        "text_on_primary": "#ffffff",
+        "bg_card": "#FFFFFF",
+        "bg_card_hover": "#E5F3FF",
+        "bg_selection": "#CCE8FF",
+        "bg_elevated": "#E1E1E1",
+        "bg_input": "#FFFFFF",
+        "bg_glass": "#FFFFFF",
+        "bg_list": "#FFFFFF",
+        "bg_toolbar": "#FFFFFF",
+        "bg_menubar": "#FFFFFF",
+        "bg_statusbar": "#F0F0F0",
+        "bg_tooltip": "#FFFFE1",
+        "bg_dialog": "#F0F0F0",
+        "border": "#D9D9D9",
+        "border_subtle": "#E5E5E5",
+        "border_focus": "#0078D7",
+        "border_entry": "#7A7A7A",
+        "border_entry_hover": "#171717",
+        "border_button": "#ADADAD",
+        "border_group": "#D9D9D9",
+        "border_nav_selected": "#99D1FF",
+        "border_tooltip": "#767676",
+        "border_default_btn": "#0078D7",
+        "primary": "#0078D7",
+        "primary_hover": "#1683DB",
+        "primary_pressed": "#005A9E",
+        "primary_muted": "#E5F1FB",
+        "primary_glow": "#0078D722",
+        "btn_fill": "#E1E1E1",
+        "btn_hover_fill": "#E5F1FB",
+        "btn_pressed_fill": "#CCE4F7",
+        "btn_pressed_border": "#005499",
+        "btn_disabled_fill": "#CCCCCC",
+        "text_primary": "#000000",
+        "text_secondary": "#6D6D6D",
+        "text_muted": "#6D6D6D",
+        "text_disabled": "#A0A0A0",
+        "text_on_primary": "#FFFFFF",
+        "text_link": "#0066CC",
+        "text_link_hover": "#0099FF",
+        "text_heading": "#0066CC",
         "success": "#107C10",
-        "success_muted": "#E6F4E6",
-        "warning": "#9A6700",
-        "warning_muted": "#FFF8E1",
+        "success_muted": "#DFF6DD",
+        "warning": "#9D5D00",
+        "warning_muted": "#FFF4CE",
         "error": "#C42B1C",
         "error_muted": "#FDE7E9",
-        "info": "#0078D4",
-        "info_muted": "#DEECF9",
-        "neutral": "#44546A",
+        # Slightly deeper blue than chrome accent so banner text meets WCAG AA on #E5F1FB.
+        "info": "#005A9E",
+        "info_muted": "#E5F1FB",
+        "neutral": "#6D6D6D",
         "neutral_muted": "#F0F0F0",
         "background": "#F0F0F0",
-        "surface": "#ffffff",
+        "surface": "#FFFFFF",
         "surface_raised": "#F0F0F0",
         "destructive_bg": "#FDE7E9",
         "destructive_hover": "#F9D2D5",
-        "destructive_text": "#A4262C",
-        "accent": "#0078D4",
-        "accent_secondary": "#106EBE",
-        "metric_blue": "#0078D4",
-        "metric_blue_bg": "#DEECF9",
-        "metric_purple": "#5C2D91",
+        "destructive_text": "#C42B1C",
+        "accent": "#0078D7",
+        "accent_secondary": "#1683DB",
+        "row_hover": "#E5F3FF",
+        "row_selected": "#CCE8FF",
+        "row_selected_unfocused": "#D9D9D9",
+        "progress_track": "#E6E6E6",
+        "progress_border": "#BCBCBC",
+        "progress_fill": "#06B025",
+        "scrollbar_track": "#F0F0F0",
+        "scrollbar_thumb": "#CDCDCD",
+        "scrollbar_thumb_hover": "#A6A6A6",
+        "scrollbar_thumb_pressed": "#606060",
+        "metric_blue": "#0078D7",
+        "metric_blue_bg": "#E5F1FB",
+        "metric_purple": "#8764B8",
         "metric_purple_bg": "#F3EDF7",
         "metric_green": "#107C10",
-        "metric_green_bg": "#E6F4E6",
+        "metric_green_bg": "#DFF6DD",
         "metric_red": "#C42B1C",
         "metric_red_bg": "#FDE7E9",
-        "metric_amber": "#9A6700",
-        "metric_amber_bg": "#FFF8E1",
-        "nav_active_text": "#FFFFFF",
-        "nav_idle_text": "#44546A",
-        "nav_indicator": "#0078D4",
-        "nav_active_bg": "#0078D4",
-        "log_info": "#44546A",
+        "metric_amber": "#9D5D00",
+        "metric_amber_bg": "#FFF4CE",
+        "nav_active_text": "#000000",
+        "nav_idle_text": "#000000",
+        "nav_indicator": "#0078D7",
+        "nav_active_bg": "#CCE8FF",
+        "log_info": "#6D6D6D",
         "log_success": "#107C10",
-        "log_warning": "#9A6700",
+        "log_warning": "#9D5D00",
         "log_error": "#C42B1C",
-        "terminal_bg": "#1E1E1E",
-        "bg_sidebar": "#F5F5F5",
-        "sidebar_border": "#CCCEDB",
-        "sidebar_text_primary": "#1E1E1E",
-        "sidebar_text_secondary": "#44546A",
-        "sidebar_text_muted": "#6B6B6B",
+        "terminal_bg": "#FFFFFF",
+        "bg_sidebar": "#FFFFFF",
+        "sidebar_border": "#D9D9D9",
+        "sidebar_text_primary": "#000000",
+        "sidebar_text_secondary": "#6D6D6D",
+        "sidebar_text_muted": "#A0A0A0",
         "sidebar_bg_card": "#FFFFFF",
-        "sidebar_bg_hover": "#E8E8E8",
-        "sidebar_bg_list": "#F5F5F5",
+        "sidebar_bg_hover": "#E5F3FF",
+        "sidebar_bg_list": "#FFFFFF",
         "sidebar_nav_active": "#CCE8FF",
-        "sidebar_nav_hover": "#E8E8E8",
-        "sidebar_nav_accent": "#0078D4",
+        "sidebar_nav_hover": "#E5F3FF",
+        "sidebar_nav_accent": "#0078D7",
         "bg_primary": "#F0F0F0",
         "bg_secondary": "#FFFFFF",
-        "bg_sidebar_legacy": "#F5F5F5",
+        "bg_sidebar_legacy": "#FFFFFF",
+        "required_marker": "#C42B1C",
+        "check_border": "#333333",
+    },
+    "dark": {
+        "appearance_mode": "dark",
+        "color_theme": _CTK_NAVY_THEME,
+        "bg_app": "#202020",
+        "bg_content": "#202020",
+        "bg_card": "#2B2B2B",
+        "bg_card_hover": "#333333",
+        "bg_selection": "#094771",
+        "bg_elevated": "#333333",
+        "bg_input": "#2B2B2B",
+        "bg_glass": "#2B2B2B",
+        "bg_list": "#2B2B2B",
+        "bg_toolbar": "#2B2B2B",
+        "bg_menubar": "#2B2B2B",
+        "bg_statusbar": "#202020",
+        "bg_tooltip": "#2B2B2B",
+        "bg_dialog": "#202020",
+        "border": "#3F3F3F",
+        "border_subtle": "#3F3F3F",
+        "border_focus": "#4CC2FF",
+        "border_entry": "#6B6B6B",
+        "border_entry_hover": "#A0A0A0",
+        "border_button": "#5A5A5A",
+        "border_group": "#3F3F3F",
+        "border_nav_selected": "#0078D7",
+        "border_tooltip": "#5A5A5A",
+        "border_default_btn": "#4CC2FF",
+        "primary": "#0078D7",
+        "primary_hover": "#1683DB",
+        "primary_pressed": "#005A9E",
+        "primary_muted": "#004E8C",
+        "primary_glow": "#0078D744",
+        "btn_fill": "#333333",
+        "btn_hover_fill": "#3D3D3D",
+        "btn_pressed_fill": "#004E8C",
+        "btn_pressed_border": "#4CC2FF",
+        "btn_disabled_fill": "#2B2B2B",
+        "text_primary": "#FFFFFF",
+        "text_secondary": "#C8C8C8",
+        "text_muted": "#C8C8C8",
+        "text_disabled": "#7A7A7A",
+        "text_on_primary": "#FFFFFF",
+        "text_link": "#4CC2FF",
+        "text_link_hover": "#6CD0FF",
+        "text_heading": "#4CC2FF",
+        "success": "#6CCB5F",
+        "success_muted": "#1E3A1C",
+        "warning": "#FCE100",
+        "warning_muted": "#3A3400",
+        "error": "#FF99A4",
+        "error_muted": "#3A1518",
+        "info": "#4CC2FF",
+        "info_muted": "#003A5C",
+        "neutral": "#C8C8C8",
+        "neutral_muted": "#2B2B2B",
+        "background": "#202020",
+        "surface": "#2B2B2B",
+        "surface_raised": "#333333",
+        "destructive_bg": "#3A1518",
+        "destructive_hover": "#4A1C20",
+        "destructive_text": "#FF99A4",
+        "accent": "#0078D7",
+        "accent_secondary": "#1683DB",
+        "row_hover": "#333333",
+        "row_selected": "#004E8C",
+        "row_selected_unfocused": "#3D3D3D",
+        "progress_track": "#3F3F3F",
+        "progress_border": "#5A5A5A",
+        "progress_fill": "#06B025",
+        "scrollbar_track": "#202020",
+        "scrollbar_thumb": "#5A5A5A",
+        "scrollbar_thumb_hover": "#6B6B6B",
+        "scrollbar_thumb_pressed": "#7A7A7A",
+        "metric_blue": "#4CC2FF",
+        "metric_blue_bg": "#003A5C",
+        "metric_purple": "#B4A0FF",
+        "metric_purple_bg": "#2A2040",
+        "metric_green": "#6CCB5F",
+        "metric_green_bg": "#1E3A1C",
+        "metric_red": "#FF99A4",
+        "metric_red_bg": "#3A1518",
+        "metric_amber": "#FCE100",
+        "metric_amber_bg": "#3A3400",
+        "nav_active_text": "#FFFFFF",
+        "nav_idle_text": "#C8C8C8",
+        "nav_indicator": "#0078D7",
+        "nav_active_bg": "#3D3D3D",
+        "log_info": "#C8C8C8",
+        "log_success": "#6CCB5F",
+        "log_warning": "#FCE100",
+        "log_error": "#FF99A4",
+        "terminal_bg": "#1A1A1A",
+        "bg_sidebar": "#202020",
+        "sidebar_border": "#3F3F3F",
+        "sidebar_text_primary": "#FFFFFF",
+        "sidebar_text_secondary": "#C8C8C8",
+        "sidebar_text_muted": "#7A7A7A",
+        "sidebar_bg_card": "#2B2B2B",
+        "sidebar_bg_hover": "#333333",
+        "sidebar_bg_list": "#202020",
+        "sidebar_nav_active": "#3D3D3D",
+        "sidebar_nav_hover": "#333333",
+        "sidebar_nav_accent": "#0078D7",
+        "bg_primary": "#202020",
+        "bg_secondary": "#2B2B2B",
+        "bg_sidebar_legacy": "#202020",
+        "required_marker": "#FF99A4",
+        "check_border": "#C8C8C8",
     },
 }
 
@@ -206,27 +309,36 @@ _SIDEBAR_FALLBACKS: dict[str, str] = {
 
 
 class ThemeManager:
-    """Manages application theme switching and design tokens."""
+    """Manages Windows 10 theme switching and design tokens."""
 
-    def __init__(self, initial: str | None = None) -> None:
-        self.current = initial or load_saved_theme()
-        if self.current not in THEMES:
-            self.current = "dark"
+    def __init__(
+        self,
+        initial: str | None = None,
+        *,
+        apply_appearance: bool = True,
+    ) -> None:
+        pref = initial or load_saved_theme_preference()
+        self.preference = pref if pref in ("light", "dark", "system") else "system"
+        resolved = resolve_theme_name(self.preference)
+        self.current = resolved
         self.colors = THEMES[self.current]
-        ctk.set_appearance_mode(self.colors["appearance_mode"])
-        ctk.set_default_color_theme(self.colors["color_theme"])
-        try:
-            ctk.set_widget_scaling(1.0)
-        except Exception:
-            pass
+        if apply_appearance:
+            ctk.set_appearance_mode(self.colors["appearance_mode"])
+            ctk.set_default_color_theme(self.colors["color_theme"])
+            apply_default_font()
+            try:
+                ctk.set_widget_scaling(1.0)
+            except Exception:
+                pass
+
+    @classmethod
+    def classic_light(cls) -> "ThemeManager":
+        """Light palette for the classic shell without changing global prefs."""
+        return cls("light", apply_appearance=False)
 
     def toggle(self) -> str:
-        self.current = "light" if self.current == "dark" else "dark"
-        self.colors = THEMES[self.current]
-        ctk.set_appearance_mode(self.colors["appearance_mode"])
-        ctk.set_default_color_theme(self.colors["color_theme"])
-        save_theme(self.current)
-        return self.current
+        nxt = "light" if self.current == "dark" else "dark"
+        return self.set(nxt)
 
     @property
     def is_light(self) -> bool:
@@ -241,25 +353,43 @@ class ThemeManager:
     def type_scale(self, key: str) -> tuple[int, str]:
         return TYPE_SCALE.get(key, TYPE_SCALE["body"])
 
-    def font(self, size: int, *, weight: str = "normal") -> ctk.CTkFont:
-        return ctk.CTkFont(family="Segoe UI", size=size, weight=weight)
+    def font(self, size: int, *, weight: str = "normal", mono: bool = False) -> ctk.CTkFont:
+        """Segoe UI font. Sizes 7-10 are Windows points (9 = the standard 9pt UI font)."""
+        family = MONO_FAMILY if mono else FONT_FAMILY
+        return ctk.CTkFont(family=family, size=pt_to_px(size), weight=weight)
 
     def log_level_color(self, level: str) -> str:
         key = f"log_{level.lower()}"
         return self.colors.get(key, self.c("text_secondary"))
 
     def set(self, name: str) -> str:
+        """Set explicit light/dark (also updates preference)."""
         if name not in THEMES:
-            name = "dark"
+            name = "light"
+        self.preference = name
         self.current = name
         self.colors = THEMES[name]
         ctk.set_appearance_mode(self.colors["appearance_mode"])
         ctk.set_default_color_theme(self.colors["color_theme"])
-        save_theme(name)
+        apply_default_font()
+        save_theme_preference(name)
+        return self.current
+
+    def set_preference(self, preference: str) -> str:
+        """Set Light / Dark / System preference and resolve the active palette."""
+        pref = preference if preference in ("light", "dark", "system") else "system"
+        self.preference = pref
+        resolved = resolve_theme_name(pref)
+        self.current = resolved
+        self.colors = THEMES[resolved]
+        ctk.set_appearance_mode(self.colors["appearance_mode"])
+        ctk.set_default_color_theme(self.colors["color_theme"])
+        apply_default_font()
+        save_theme_preference(pref)
         return self.current
 
     def get(self, key: str) -> str:
-        return self.colors.get(key, "#ffffff")
+        return self.colors.get(key, THEMES["light"].get(key, "#FFFFFF"))
 
     def c(self, key: str) -> str:
         return self.get(key)
@@ -269,10 +399,10 @@ class ThemeManager:
         return self.colors.get(f"sidebar_{key}", self.c(fallback))
 
     def scroll_kwargs(self) -> dict[str, str]:
-        """Colors for CTkScrollableFrame so dark mode never shows a light OS bar."""
+        """Classic flat Windows scrollbar colors for CTkScrollableFrame."""
         return {
-            "scrollbar_button_color": self.c("bg_elevated"),
-            "scrollbar_button_hover_color": self.c("primary"),
+            "scrollbar_button_color": self.c("scrollbar_thumb"),
+            "scrollbar_button_hover_color": self.c("scrollbar_thumb_hover"),
         }
 
 
@@ -305,17 +435,93 @@ def _save_ui_prefs(data: dict) -> None:
         pass
 
 
+def read_windows_apps_use_light_theme() -> bool | None:
+    """Return True/False from AppsUseLightTheme, or None if unavailable."""
+    try:
+        import winreg
+
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        )
+        try:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            return bool(int(value))
+        finally:
+            winreg.CloseKey(key)
+    except Exception:
+        return None
+
+
+def resolve_theme_name(preference: str) -> str:
+    """Map light/dark/system preference to an active THEMES key."""
+    if preference == "light":
+        return "light"
+    if preference == "dark":
+        return "dark"
+    apps_light = read_windows_apps_use_light_theme()
+    if apps_light is None:
+        return "light"
+    return "light" if apps_light else "dark"
+
+
+def load_saved_theme_preference() -> str:
+    data = _load_ui_prefs()
+    pref = str(data.get("theme_preference") or data.get("theme") or "system").lower()
+    if pref in ("light", "dark", "system"):
+        return pref
+    return "system"
+
+
 def load_saved_theme() -> str:
-    theme = _load_ui_prefs().get("theme", "dark")
-    if theme in THEMES:
-        return theme
-    return "dark"
+    """Resolved active palette (light/dark). Kept for older callers."""
+    return resolve_theme_name(load_saved_theme_preference())
 
 
 def save_theme(name: str) -> None:
+    save_theme_preference(name)
+
+
+def save_theme_preference(preference: str) -> None:
+    pref = preference if preference in ("light", "dark", "system") else "system"
     data = _load_ui_prefs()
-    data["theme"] = name
+    data["theme_preference"] = pref
+    data["theme"] = resolve_theme_name(pref)
     _save_ui_prefs(data)
+
+
+def set_process_dpi_awareness() -> None:
+    """Make text sharp at 125%/150% scaling on Windows."""
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def apply_immersive_dark_titlebar(window, *, dark: bool) -> None:
+    """Windows 10/11 immersive dark title bar via DwmSetWindowAttribute."""
+    try:
+        import ctypes
+
+        hwnd = int(window.winfo_id())
+        value = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.windll.dwmapi
+        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 1903+); 19 = older builds.
+        for attr in (20, 19):
+            try:
+                dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
+                break
+            except Exception:
+                continue
+    except Exception:
+        pass
 
 
 def load_last_username() -> str:

@@ -52,6 +52,33 @@ def _is_remote_path(path: str) -> bool:
     return normalized.startswith("/") or normalized.startswith("mnt/")
 
 
+def _resolve_remote_restore_source(request: RestoreRequest) -> str:
+    """Pick the concrete remote backup path for server-side restore.
+
+    Prefer ``backup_path`` when it is a specific file/archive (or a path under
+    ``remote_source_dir``). Never fall back to a bare parent folder when a full
+    file path is available — that made plain ``.sql`` restores call pg_restore
+    against ``/mnt/backup`` and fail.
+    """
+    backup = (request.backup_path or "").strip().replace("\\", "/")
+    remote = (request.remote_source_dir or "").strip().replace("\\", "/")
+    if backup and remote:
+        b = backup.rstrip("/")
+        r = remote.rstrip("/")
+        if b == r or b.startswith(r + "/"):
+            return backup
+        if r.startswith(b + "/"):
+            return remote
+        backup_name = PurePosixPath(backup).name
+        if backup_name and "/" not in backup.strip("/"):
+            return f"{r}/{backup_name}"
+        if PurePosixPath(backup).suffix:
+            return backup
+        if PurePosixPath(remote).suffix:
+            return remote
+    return backup or remote
+
+
 def _uses_server_restore(request: RestoreRequest) -> bool:
     if request.restore_source == RestoreSourceType.OTHER_SERVER:
         return request.restore_target == RestoreTargetType.LINUX_SERVER
@@ -144,6 +171,15 @@ class RestoreService:
                 progress_callback(pct, msg)
 
         try:
+            if request.db_type == DatabaseType.MSSQL:
+                self._restore_mssql_native(request, result, _track_progress)
+                audit.log(
+                    "restore", user, request.backup_path, "success",
+                    {"db_type": request.db_type.value},
+                )
+                logger.info("SQL Server restore completed from %s", request.backup_path)
+                return result
+
             request = self._prepare_restore_request(request, _track_progress)
             backup_path = Path(request.backup_path)
             remote_backup = _is_remote_path(request.backup_path)
@@ -165,7 +201,6 @@ class RestoreService:
                 DatabaseType.POSTGRESQL: self._restore_postgresql,
                 DatabaseType.MYSQL: self._restore_mysql,
                 DatabaseType.MONGODB: self._restore_mongodb,
-                DatabaseType.MSSQL: self._restore_mssql,
             }
             handler = handlers.get(request.db_type)
             if not handler:
@@ -219,7 +254,7 @@ class RestoreService:
             return request.model_copy(update={"use_remote_exec": True})
 
         ssh = _resolve_restore_ssh(request)
-        remote_path = (request.remote_source_dir or request.backup_path or "").strip()
+        remote_path = _resolve_remote_restore_source(request)
         if not remote_path:
             raise RestoreError("Select a backup file or folder on the Remote Linux Server.")
 
@@ -334,12 +369,19 @@ class RestoreService:
         progress_callback: Callable[[float, str], None] | None,
     ) -> None:
         conn = resolve_connection(request.profile)
-        db = request.database or conn.database
+        cluster = bool(getattr(request, "pg_restore_all_databases", False))
+        # pg_dumpall scripts need a maintenance DB to start; the SQL then creates/switches DBs.
+        db = "postgres" if cluster else (request.database or conn.database or "postgres")
 
         if _uses_server_restore(request) or _is_remote_path(str(backup_path)):
-            remote_source = (request.remote_source_dir or request.backup_path or "").strip()
+            remote_source = _resolve_remote_restore_source(request)
             if not remote_source:
                 raise RestoreError("Select a backup file on the Linux server.")
+            if cluster and _remote_pg_uses_pg_restore(remote_source):
+                raise RestoreError(
+                    "All-databases restore needs a plain SQL pg_dumpall file (.sql), "
+                    "not a custom/tar/directory pg_dump backup."
+                )
             ssh = _resolve_restore_ssh(request)
             self._restore_postgresql_via_ssh(
                 request, conn, db, remote_source, ssh, progress_callback
@@ -352,6 +394,11 @@ class RestoreService:
             raise RestoreError("Use pg_restore for directory format backups via CLI")
 
         if is_pg_custom_dump(backup_path):
+            if cluster:
+                raise RestoreError(
+                    "All-databases restore needs a plain SQL pg_dumpall file (.sql), "
+                    "not a custom pg_dump archive."
+                )
             pg_restore = resolve_local_pg_tool("pg_restore")
             cmd = [
                 pg_restore,
@@ -458,7 +505,7 @@ class RestoreService:
         db = request.database or conn.database
 
         if _uses_server_restore(request) or _is_remote_path(str(backup_path)):
-            remote_source = (request.remote_source_dir or request.backup_path or "").strip()
+            remote_source = _resolve_remote_restore_source(request)
             if not remote_source:
                 raise RestoreError("Select a backup file on the Linux server.")
             ssh = _resolve_restore_ssh(request)
@@ -603,11 +650,8 @@ class RestoreService:
 
         ssh = _resolve_restore_ssh(request)
 
-        remote_source = request.remote_source_dir if (
-            request.remote_source_dir and _is_remote_path(request.remote_source_dir)
-        ) else (
-            request.backup_path if _is_remote_path(request.backup_path) else None
-        )
+        resolved = _resolve_remote_restore_source(request)
+        remote_source = resolved if resolved and _is_remote_path(resolved) else None
         self._restore_mongodb_via_ssh(
             request, conn, backup_path, ssh, remote_source, progress_callback
         )
@@ -766,18 +810,47 @@ class RestoreService:
             detail = stderr.strip() or stdout.strip() or "unknown error"
             raise RestoreError(f"Remote mongorestore failed: {detail}")
 
-    def _restore_mssql(
+    def _restore_mssql_native(
         self,
         request: RestoreRequest,
-        backup_path: Path,
-        progress_callback: Callable[[float, str], None] | None,
+        result: OperationResult,
+        track: Callable[[float, str], None],
     ) -> None:
-        conn = resolve_connection(request.profile)
-        db = request.database or conn.database
-        connector = get_connector(DatabaseType.MSSQL, request.profile)
-        connector.execute_script(
-            f"RESTORE DATABASE [{db}] FROM DISK = N'{backup_path}' WITH REPLACE"
+        """Native RESTORE DATABASE / RESTORE LOG; the file lives on the SQL Server machine."""
+        from backend.services.mssql_native import (
+            MssqlNativeError,
+            MssqlRestoreOptions,
+            run_mssql_restore,
         )
+
+        conn = resolve_connection(request.profile)
+        options = MssqlRestoreOptions(
+            path=(request.backup_path or "").strip(),
+            database=(request.database or "").strip(),
+            replace=request.mssql_replace or request.drop_existing,
+            norecovery=request.mssql_norecovery,
+            stopat=(request.mssql_stopat or "").strip(),
+            verify=request.validate_backup,
+        )
+        try:
+            outcome = run_mssql_restore(conn, options, progress=track)
+        except MssqlNativeError as exc:
+            raise RestoreError(str(exc)) from exc
+
+        result.status = OperationStatus.COMPLETED
+        result.message = (
+            f"{outcome.kind} backup restored into {outcome.database} ({outcome.state.lower()})."
+        )
+        result.completed_at = datetime.now(timezone.utc)
+        result.details = {
+            **(result.details or {}),
+            "db_type": request.db_type.value,
+            "database": outcome.database,
+            "state": outcome.state,
+            "progress": 1.0,
+            "server_side": True,
+            "summary": outcome.summary_lines(),
+        }
 
     def get_operation(self, operation_id: str) -> OperationResult | None:
         return _operations.get(operation_id)

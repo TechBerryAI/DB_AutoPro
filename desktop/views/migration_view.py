@@ -41,9 +41,20 @@ from backend.services.pg_sql_migration.workflow import build_pg_sql_plan, start_
 from backend.services.pg_mongo_migration.engine import MongoTargetSession
 from backend.services.pg_mongo_migration.precheck import assess_pg_mongo
 from backend.services.pg_mongo_migration.workflow import build_pg_mongo_plan, start_pg_mongo_migration
+from backend.services.mysql_out_migration.precheck import assess_mysql_to_mongo, assess_mysql_to_sql, is_mysql_outbound
+from backend.services.mysql_out_migration.source import make_count_source as make_mysql_count_source
+from backend.services.mysql_out_migration.source import make_fetch_batches as make_mysql_fetch_batches
+from backend.services.mssql_out_migration.precheck import (
+    assess_mssql_to_mongo,
+    assess_mssql_to_mysql,
+    assess_mssql_to_sql,
+    is_mssql_outbound,
+)
+from backend.services.mssql_out_migration.source import make_count_source as make_mssql_count_source
+from backend.services.mssql_out_migration.source import make_fetch_batches as make_mssql_fetch_batches
 from desktop.connection_store import load_saved_servers
 from desktop.design_system import card, primary_button, secondary_button
-from desktop.ops_widgets import page_header
+from desktop.win_widgets import win_page_header, win_progress
 from backend.services.migration_framework.destination import (
     create_mssql_destination,
     create_mysql_destination,
@@ -173,21 +184,22 @@ class MigrationView(BaseView):
         self._load_servers()
 
     def _build_ui(self) -> None:
+        # Windows 10 dialog chrome — style only; migration workflow unchanged.
+        self.configure(fg_color=self.theme.c("bg_dialog"))
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
-        scroll = themed_scrollable_frame(self, self.theme)
-        scroll.grid(row=0, column=0, sticky="nsew", padx=24, pady=(16, 12))
+        scroll = themed_scrollable_frame(self, self.theme, fg_color=self.theme.c("bg_dialog"))
+        scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         scroll.grid_columnconfigure(0, weight=1)
-        page_header(
+        win_page_header(
             scroll,
             self.theme,
             "Migration",
             subtitle="Safely migrate database schema and data between supported database systems.",
-            pady=(0, 12),
-        )
+        ).pack(anchor="w", fill="x", pady=(0, 8))
 
-        pair = ctk.CTkFrame(scroll, fg_color="transparent")
-        pair.pack(fill="x", pady=(0, 10))
+        pair = ctk.CTkFrame(scroll, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+        pair.pack(fill="x", pady=(0, 8))
         pair.grid_columnconfigure(0, weight=1)
         pair.grid_columnconfigure(1, weight=1)
         self._build_source_card(pair).grid(row=0, column=0, sticky="nsew", padx=(0, 6))
@@ -200,24 +212,26 @@ class MigrationView(BaseView):
 
     def _label_style(self) -> dict:
         return {
-            "font": ctk.CTkFont(size=12),
-            "text_color": self.theme.c("text_secondary"),
-            "anchor": "w",
+            "font": self.theme.font(9),
+            "text_color": self.theme.c("text_primary"),
+            "anchor": "e",
         }
 
     def _help(self, parent, text: str) -> ctk.CTkLabel:
         return ctk.CTkLabel(
             parent,
             text=text,
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(8),
+            text_color=self.theme.c("text_secondary"),
             anchor="w",
             justify="left",
             wraplength=720,
         )
 
     def _combo(self, parent, values, selected, command):
-        box = ctk.CTkComboBox(parent, values=values, command=command)
+        from desktop.win_widgets import win_combo
+
+        box = win_combo(parent, self.theme, values=list(values), command=command, width=260)
         box.set(selected)
         return box
 
@@ -226,11 +240,14 @@ class MigrationView(BaseView):
         entry.bind("<FocusOut>", lambda _e: command())
 
     def _row(self, body, row: int, text: str, widget) -> None:
-        ctk.CTkLabel(body, text=text, **self._label_style()).grid(row=row, column=0, padx=(0, 12), pady=6, sticky="w")
-        widget.grid(row=row, column=1, pady=6, sticky="ew")
+        label = text if text.endswith(":") else f"{text}:"
+        ctk.CTkLabel(body, text=label, width=140, **self._label_style()).grid(
+            row=row, column=0, padx=(0, 8), pady=4, sticky="e"
+        )
+        widget.grid(row=row, column=1, pady=4, sticky="ew")
 
     def _saved_row(self, parent, row: int, command):
-        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        frame = ctk.CTkFrame(parent, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
         frame.grid(row=row, column=0, columnspan=2, sticky="ew")
         frame.grid_columnconfigure(1, weight=1)
         widget = self._combo(frame, ["(none)"], "(none)", command)
@@ -238,21 +255,25 @@ class MigrationView(BaseView):
         return frame, widget
 
     def _fields(self, body) -> ctk.CTkFrame:
-        fields = ctk.CTkFrame(body, fg_color="transparent")
+        fields = ctk.CTkFrame(body, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
         fields.pack(fill="x")
         fields.grid_columnconfigure(1, weight=1)
         return fields
 
     def _plain_entry(self, parent, *, placeholder: str = "", value: str = "") -> ctk.CTkEntry:
-        entry = ctk.CTkEntry(parent, show=secret_entry_show(True), placeholder_text=placeholder)
+        from desktop.win_widgets import win_entry
+
+        entry = win_entry(parent, self.theme, placeholder=placeholder, width=260)
         if value:
             entry.insert(0, value)
         return entry
 
     def _secret_field(self, parent):
-        wrap = ctk.CTkFrame(parent, fg_color="transparent")
+        wrap = ctk.CTkFrame(parent, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
         wrap.grid_columnconfigure(0, weight=1)
-        entry = ctk.CTkEntry(wrap, show=secret_entry_show(False))
+        from desktop.win_widgets import win_entry
+
+        entry = win_entry(wrap, self.theme, width=200, show=secret_entry_show(False))
         entry.grid(row=0, column=0, sticky="ew")
         visible = ctk.BooleanVar(value=False)
 
@@ -261,7 +282,7 @@ class MigrationView(BaseView):
             entry.configure(show=secret_entry_show(visible.get()))
             button.configure(text="Hide" if visible.get() else "Show")
 
-        button = secondary_button(wrap, self.theme, text="Show", command=toggle, width=70)
+        button = secondary_button(wrap, self.theme, text="Show", command=toggle, width=75)
         button.grid(row=0, column=1, padx=(8, 0))
         return wrap, entry
 
@@ -287,14 +308,16 @@ class MigrationView(BaseView):
         auth_database = self._plain_entry(auth_row, placeholder="admin, or the database where this user was created")
         self._row(auth_row, 0, "Auth database", auth_database)
         auth_row.grid(row=4, column=0, columnspan=2, sticky="ew")
-        ssh_box = ctk.CTkCheckBox(
+        from desktop.win_widgets import win_check
+
+        ssh_box = win_check(
             frame,
+            self.theme,
             text="Connect through SSH",
             variable=ssh,
             command=lambda: self._on_ssh_toggle(side),
-            text_color=self.theme.c("text_primary"),
         )
-        ssh_box.grid(row=5, column=0, columnspan=2, pady=6, sticky="w")
+        ssh_box.grid(row=5, column=0, columnspan=2, pady=4, sticky="w")
         extras.grid(row=6, column=0, columnspan=2, sticky="ew")
         self._row(extras, 0, "Linux username", linux_username)
         self._row(extras, 1, "Linux password", linux_password_row)
@@ -330,15 +353,15 @@ class MigrationView(BaseView):
             "Connect a source session to list databases",
             self._on_source_db_pick,
         )
-        self.tables = ctk.CTkEntry(fields, placeholder_text="Optional table names, separated by commas")
-        self.tables_label = ctk.CTkLabel(fields, text="Tables", **self._label_style())
+        self.tables = self._plain_entry(fields, placeholder="Optional table names, separated by commas")
+        self.tables_label = ctk.CTkLabel(fields, text="Tables:", width=140, **self._label_style())
         self._row(fields, 0, "Database type", self.source_type)
         self._row(fields, 1, "Connection", self.source_method)
         self.source_typed = self._build_typed_fields(fields, "source")
         self.source_typed.grid(row=2, column=0, columnspan=2, sticky="ew")
         self._row(fields, 3, "Server database", self.source_db_list)
-        self.tables_label.grid(row=4, column=0, padx=(0, 12), pady=6, sticky="w")
-        self.tables.grid(row=4, column=1, pady=6, sticky="ew")
+        self.tables_label.grid(row=4, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.tables.grid(row=4, column=1, pady=4, sticky="ew")
         self.source_details = self._help(body, describe_server_endpoint(None))
         self.source_details.pack(fill="x", pady=(2, 0))
         self.source_status = self._help(body, "Connection has not been tested for the current source.")
@@ -352,23 +375,28 @@ class MigrationView(BaseView):
         fields = self._fields(body)
         self.target_type = self._combo(fields, list(TARGET_TYPES), POSTGRESQL, self._on_target_type)
         self.target_method = self._combo(fields, list(CONNECTION_METHODS), METHOD_TYPED, lambda _v: self._on_method("target"))
-        self.target_database = ctk.CTkEntry(fields)
+        self.target_database = self._plain_entry(fields)
         self.strategy = self._combo(fields, list(_STRATEGIES), "Skip existing tables", self._on_strategy)
         self._row(fields, 0, "Migrate to", self.target_type)
         self._row(fields, 1, "Connection", self.target_method)
         self.target_saved_row, self.target_server = self._saved_row(fields, 2, self._on_target_server)
         self.target_typed = self._build_typed_fields(fields, "target")
         self.target_typed.grid(row=3, column=0, columnspan=2, sticky="ew")
-        self._row(fields, 4, "Destination copy name", self.target_database)
-        self._row(fields, 5, "Conflicts", self.strategy)
-        dump_row = ctk.CTkFrame(fields, fg_color="transparent")
-        dump_row.grid_columnconfigure(0, weight=1)
-        self.target_dump_dir = ctk.CTkEntry(
-            dump_row, placeholder_text="Connect to the target through SSH first", state="disabled"
+        self.dest_label = ctk.CTkLabel(
+            fields, text="Destination copy name:", width=140, **self._label_style()
         )
+        self.dest_label.grid(row=4, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.target_database.grid(row=4, column=1, pady=4, sticky="ew")
+        self._row(fields, 5, "Conflicts", self.strategy)
+        dump_row = ctk.CTkFrame(fields, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+        dump_row.grid_columnconfigure(0, weight=1)
+        self.target_dump_dir = self._plain_entry(
+            dump_row, placeholder="Connect to the target through SSH first"
+        )
+        self.target_dump_dir.configure(state="disabled")
         self.target_dump_dir.grid(row=0, column=0, sticky="ew")
         self.target_dump_browse = secondary_button(
-            dump_row, self.theme, text="Browse", command=self._browse_target_folder, width=90
+            dump_row, self.theme, text="Browse", command=self._browse_target_folder, width=75
         )
         self.target_dump_browse.grid(row=0, column=1, padx=(8, 0))
         self.target_dump_browse.configure(state="disabled")
@@ -387,22 +415,25 @@ class MigrationView(BaseView):
         ).pack(fill="x", pady=(2, 0))
         self.target_status = self._help(body, "Connection has not been tested for the current target.")
         self.target_status.pack(fill="x", pady=(2, 8))
-        target_buttons = ctk.CTkFrame(body, fg_color="transparent")
+        target_buttons = ctk.CTkFrame(body, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
         target_buttons.pack(anchor="w")
         primary_button(
-            target_buttons, self.theme, text="Connect", command=lambda: self._test_side("target"), width=130
-        ).pack(side="left", padx=(0, 8))
+            target_buttons, self.theme, text="Connect", command=lambda: self._test_side("target"), width=90
+        ).pack(side="left", padx=(0, 6))
         secondary_button(
-            target_buttons, self.theme, text="Test Target", command=lambda: self._test_side("target"), width=130
+            target_buttons, self.theme, text="Test Target", command=lambda: self._test_side("target"), width=100
         ).pack(side="left")
         self._bind_entry(self.target_database, self._on_dest_typed)
         return shell
 
     def _option_row(self, parent, label: str):
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", pady=6)
+        row = ctk.CTkFrame(parent, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+        row.pack(fill="x", pady=4)
         row.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(row, text=label, width=160, **self._label_style()).grid(row=0, column=0, padx=(0, 12), sticky="w")
+        text = label if label.endswith(":") else f"{label}:"
+        ctk.CTkLabel(row, text=text, width=160, **self._label_style()).grid(
+            row=0, column=0, padx=(0, 8), sticky="e"
+        )
         return row
 
     def _show_build_error(self, exc: Exception) -> None:
@@ -410,48 +441,49 @@ class MigrationView(BaseView):
         ctk.CTkLabel(
             self,
             text="The Migration page could not be built.",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(14, weight="bold"),
+            text_color=self.theme.c("text_heading"),
             anchor="w",
-        ).pack(padx=24, pady=(24, 8), fill="x")
+        ).pack(padx=8, pady=(16, 8), fill="x")
         ctk.CTkLabel(
             self,
             text=message,
-            font=ctk.CTkFont(size=12),
+            font=self.theme.font(9),
             text_color=self.theme.c("error"),
             anchor="w",
             justify="left",
             wraplength=720,
-        ).pack(padx=24, fill="x")
+        ).pack(padx=8, fill="x")
         self.log(f"Migration page failed to open: {message}", "ERROR")
 
     def _build_options_card(self, parent) -> None:
         shell, body = card(parent, self.theme, title="Migration options")
-        shell.pack(fill="x", pady=(0, 10))
+        shell.pack(fill="x", pady=(0, 8))
         scope_row = self._option_row(body, "Scope")
         self.scope = self._combo(scope_row, list(_SCOPES), "Schema and data", self._on_form_changed)
         self.scope.grid(row=0, column=1, sticky="ew")
         batch_row = self._option_row(body, "Batch size")
-        self.batch_size = ctk.CTkEntry(batch_row)
-        self.batch_size.insert(0, "1000")
+        self.batch_size = self._plain_entry(batch_row, value="50000")
         self.batch_size.grid(row=0, column=1, sticky="ew")
         timeout_row = self._option_row(body, "Statement timeout (ms)")
-        self.timeout_ms = ctk.CTkEntry(timeout_row)
-        self.timeout_ms.insert(0, "0")
+        self.timeout_ms = self._plain_entry(timeout_row, value="0")
         self.timeout_ms.grid(row=0, column=1, sticky="ew")
         self.pair_help = self._help(body, pair_summary(POSTGRESQL, POSTGRESQL))
         self.pair_help.pack(fill="x", pady=(4, 0))
         self._help(
             body,
-            "Batch size must be 1 to 100000. Timeout 0 means the session default is left unchanged. "
+            "Batch size must be 1 to 100000 (default 50000 for faster bulk COPY). "
+            "Timeout 0 means the session default is left unchanged. "
             "Only public tables are migrated. Views, functions, triggers, and non-public schemas are not copied.",
         ).pack(fill="x", pady=(4, 0))
         self._bind_entry(self.batch_size, self._on_form_changed)
         self._bind_entry(self.timeout_ms, self._on_form_changed)
 
     def _build_safety_card(self, parent) -> None:
+        from desktop.win_widgets import win_check
+
         shell, body = card(parent, self.theme, title="Safety and confirmation")
-        shell.pack(fill="x", pady=(0, 10))
+        shell.pack(fill="x", pady=(0, 8))
         self.target_identity_label = self._help(
             body,
             "Test the target to show the verified database type, host, port, and name. "
@@ -461,26 +493,27 @@ class MigrationView(BaseView):
         self.accept_backup = ctk.BooleanVar(value=False)
         self.confirm_replace = ctk.BooleanVar(value=False)
         self.confirm_plan = ctk.BooleanVar(value=False)
-        self.backup_box = ctk.CTkCheckBox(
+        self.backup_box = win_check(
             body,
+            self.theme,
             text=BACKUP_ACK_TEXT,
             variable=self.accept_backup,
-            text_color=self.theme.c("text_primary"),
         )
-        self.backup_box.pack(anchor="w", pady=3)
-        self.replace_box = ctk.CTkCheckBox(
+        self.backup_box.pack(anchor="w", pady=2)
+        self.replace_box = win_check(
             body,
+            self.theme,
             text=REPLACE_CONFIRM_TEXT,
             variable=self.confirm_replace,
-            text_color=self.theme.c("error"),
         )
-        self.replace_box.pack(anchor="w", pady=3)
-        ctk.CTkCheckBox(
+        self.replace_box.configure(text_color=self.theme.c("error"))
+        self.replace_box.pack(anchor="w", pady=2)
+        win_check(
             body,
+            self.theme,
             text=PLAN_CONFIRM_TEXT,
             variable=self.confirm_plan,
-            text_color=self.theme.c("text_primary"),
-        ).pack(anchor="w", pady=3)
+        ).pack(anchor="w", pady=2)
         self._help(
             body,
             "A backup file is not required to copy data. Checking the restore acknowledgement only records "
@@ -489,46 +522,61 @@ class MigrationView(BaseView):
 
     def _build_workflow_card(self, parent) -> None:
         shell, body = card(parent, self.theme, title="Workflow")
-        shell.pack(fill="x", pady=(0, 10))
+        shell.pack(fill="x", pady=(0, 8))
         self._help(
             body,
             "1. Test Source  2. Test Target  3. Validate Configuration  4. Preview Plan  "
             "5. Review and confirm  6. Start Migration",
         ).pack(fill="x", pady=(0, 8))
-        row = ctk.CTkFrame(body, fg_color="transparent")
+        row = ctk.CTkFrame(body, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
         row.pack(fill="x")
-        secondary_button(row, self.theme, text="Test Source", command=lambda: self._test_side("source"), width=120).pack(side="left", padx=(0, 8), pady=(0, 8))
-        secondary_button(row, self.theme, text="Test Target", command=lambda: self._test_side("target"), width=120).pack(side="left", padx=(0, 8), pady=(0, 8))
-        secondary_button(row, self.theme, text="Validate Configuration", command=self._validate, width=180).pack(side="left", padx=(0, 8), pady=(0, 8))
-        secondary_button(row, self.theme, text="Preview Plan", command=self._preview, width=130).pack(side="left", padx=(0, 8), pady=(0, 8))
-        primary_button(row, self.theme, text="Start Migration", command=self._start, width=150).pack(side="left", padx=(0, 8), pady=(0, 8))
-        secondary_button(row, self.theme, text="Cancel", command=self._cancel_migration, width=90).pack(side="left", pady=(0, 8))
+        secondary_button(row, self.theme, text="Test Source", command=lambda: self._test_side("source"), width=90).pack(side="left", padx=(0, 6), pady=(0, 6))
+        secondary_button(row, self.theme, text="Test Target", command=lambda: self._test_side("target"), width=90).pack(side="left", padx=(0, 6), pady=(0, 6))
+        secondary_button(row, self.theme, text="Validate Configuration", command=self._validate, width=140).pack(side="left", padx=(0, 6), pady=(0, 6))
+        secondary_button(row, self.theme, text="Preview Plan", command=self._preview, width=100).pack(side="left", padx=(0, 6), pady=(0, 6))
+        primary_button(row, self.theme, text="Start Migration", command=self._start, width=120).pack(side="left", padx=(0, 6), pady=(0, 6))
+        secondary_button(row, self.theme, text="Cancel", command=self._cancel_migration, width=75).pack(side="left", pady=(0, 6))
 
     def _build_progress_card(self, parent) -> None:
         shell, body = card(parent, self.theme, title="Progress and results")
-        shell.pack(fill="x", pady=(0, 10))
-        self.operation_label = ctk.CTkLabel(body, text="Operation ID: none", font=ctk.CTkFont(size=12), text_color=self.theme.c("text_secondary"), anchor="w")
+        shell.pack(fill="x", pady=(0, 8))
+        self.operation_label = ctk.CTkLabel(
+            body, text="Operation ID: none", font=self.theme.font(9), text_color=self.theme.c("text_secondary"), anchor="w"
+        )
         self.operation_label.pack(fill="x")
-        self.status_label = ctk.CTkLabel(body, text="Ready", font=ctk.CTkFont(size=12), text_color=self.theme.c("text_secondary"), anchor="w")
+        self.status_label = ctk.CTkLabel(
+            body, text="Ready", font=self.theme.font(9), text_color=self.theme.c("text_secondary"), anchor="w"
+        )
         self.status_label.pack(fill="x", pady=(2, 6))
-        self.progress = ctk.CTkProgressBar(body)
-        self.progress.set(0)
+        self.progress = win_progress(body, self.theme)
         self.progress.pack(fill="x", pady=(0, 6))
         self.time_label = ctk.CTkLabel(
             body,
             text="Elapsed: 0s. Remaining time is unknown until a table finishes.",
-            font=ctk.CTkFont(size=12),
+            font=self.theme.font(9),
             text_color=self.theme.c("text_secondary"),
             anchor="w",
         )
         self.time_label.pack(fill="x")
-        self.counts_label = ctk.CTkLabel(body, text=self._count_text(), font=ctk.CTkFont(size=12), text_color=self.theme.c("text_secondary"), anchor="w")
+        self.counts_label = ctk.CTkLabel(
+            body, text=self._count_text(), font=self.theme.font(9), text_color=self.theme.c("text_secondary"), anchor="w"
+        )
         self.counts_label.pack(fill="x", pady=(2, 0))
 
     def _build_results_card(self, parent) -> None:
         shell, body = card(parent, self.theme, title="Details")
-        shell.pack(fill="both", expand=True, pady=(0, 10))
-        self.results = ctk.CTkTextbox(body, height=220, activate_scrollbars=True)
+        shell.pack(fill="both", expand=True, pady=(0, 8))
+        self.results = ctk.CTkTextbox(
+            body,
+            height=220,
+            activate_scrollbars=True,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_entry"),
+            fg_color=self.theme.c("surface"),
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9, mono=True),
+        )
         self.results.pack(fill="both", expand=True)
 
     def _form_state(self) -> MigrationFormState:
@@ -874,12 +922,53 @@ class MigrationView(BaseView):
             return
         if force:
             self._dest_manual = False
-        name = destination_copy_name(self._side_database("source"), self.target_type.get())
+        from backend.services.migration_framework.registry import _norm
+
+        target_kind = self.target_type.get()
+        self._sync_destination_label(target_kind)
+        if _norm(target_kind) == ORACLE:
+            # Oracle needs service/SID (ORCL…), never the PostgreSQL source DB name.
+            server = self._peek_server("target")
+            service = (getattr(server, "database", "") or "").strip() if server else ""
+            current = self.target_database.get().strip()
+            source_db = self._side_database("source")
+            if service:
+                if current != service:
+                    self.target_database.delete(0, "end")
+                    self.target_database.insert(0, service)
+                return
+            # Clear a wrongly auto-filled source database name.
+            if current and (
+                current == source_db
+                or current == destination_copy_name(source_db, POSTGRESQL)
+            ):
+                self.target_database.delete(0, "end")
+            return
+        name = destination_copy_name(self._side_database("source"), target_kind)
         if self.target_database.get().strip() == name:
             return
         self.target_database.delete(0, "end")
         if name:
             self.target_database.insert(0, name)
+
+    def _sync_destination_label(self, target_kind: str | None = None) -> None:
+        if not hasattr(self, "dest_label"):
+            return
+        from backend.services.migration_framework.registry import _norm
+
+        kind = _norm(target_kind or self.target_type.get())
+        if kind == ORACLE:
+            self.dest_label.configure(text="Oracle service / SID:")
+            try:
+                self.target_database.configure(placeholder_text="e.g. ORCL, XE, FREEPDB1 — not the PostgreSQL DB name")
+            except Exception:
+                pass
+        else:
+            self.dest_label.configure(text="Destination copy name:")
+            try:
+                self.target_database.configure(placeholder_text="")
+            except Exception:
+                pass
 
     def _peek_server(self, side: str):
         try:
@@ -1019,14 +1108,37 @@ class MigrationView(BaseView):
         if server_only:
             probe = server_probe_database(kind)
             if kind == ORACLE and side == "target":
-                dest = (self._side_database("target") if database is None else database).strip()
-                if dest:
-                    probe = dest
+                # Prefer the saved Oracle service/SID; fall back to the Destination field.
+                # Never leave probe empty — oracledb requires a service name.
+                saved_service = (getattr(server, "database", "") or "").strip()
+                dest = (self._side_database("target") if database is None else database or "").strip()
+                source_db = self._side_database("source")
+                candidate = saved_service or dest
+                if candidate and candidate == source_db:
+                    # Typed form previously auto-filled PostgreSQL DB name as SID.
+                    candidate = saved_service
+                if not candidate:
+                    raise ValueError(
+                        "Enter the Oracle service name or SID in 'Oracle service / SID' "
+                        "(for example ORCL, XE, or FREEPDB1). "
+                        "Do not use the PostgreSQL database name (e.g. company_db)."
+                    )
+                probe = candidate
             with open_migration_endpoint(server, probe, self.connection, allow_empty=not bool(probe)) as result:
                 yield result, self._connector_from_result(side, result, kind)
             return
         name = self._side_database(side) if database is None else database
         if side == "target":
+            if kind == ORACLE:
+                saved_service = (getattr(server, "database", "") or "").strip()
+                source_db = self._side_database("source")
+                if (name or "").strip() == source_db and saved_service:
+                    name = saved_service
+                elif (name or "").strip() == source_db and not saved_service:
+                    raise ValueError(
+                        "Enter the Oracle service name or SID (for example ORCL, XE, or FREEPDB1). "
+                        f"'{name}' is the PostgreSQL source database, not an Oracle service."
+                    )
             error = destination_name_error(name, kind)
             if error:
                 raise ValueError(error)
@@ -1145,10 +1257,28 @@ class MigrationView(BaseView):
             return str(getattr(getattr(connector, "config", None), "database", "") or "")
         return str((rows or [{}])[0].get("database_name") or "")
 
+    def _migration_alert(self, title: str, message: str, *, success: bool = False, height: int = 300) -> None:
+        """Same Connect-style popup used after server connect."""
+        try:
+            from desktop.overlay import alert
+
+            alert(
+                self.winfo_toplevel(),
+                self.theme,
+                title=title,
+                message=(message or "").strip() or title,
+                height=height,
+                success=success,
+            )
+        except Exception:
+            pass
+
     def _test_side(self, side: str) -> None:
         selected = self._side_type(side)
         if side == "source" and self._engine_block():
-            self._write(f"{side.title()} was not tested. {self._engine_block()}")
+            text = f"{side.title()} was not tested. {self._engine_block()}"
+            self._write(text)
+            self._migration_alert(f"{side.title()} was not tested", text, success=False)
             return
 
         # Read every Tk widget here on the main thread; the worker only uses these values.
@@ -1159,6 +1289,7 @@ class MigrationView(BaseView):
             text = f"{side.title()} connection failed: {exc}"
             status.configure(text=text)
             self._write(text)
+            self._migration_alert(f"{side.title()} connection failed", text, success=False)
             return
         dest_name = self._side_database("target") if side == "target" else ""
         source_name = self._side_database("source")
@@ -1251,6 +1382,19 @@ class MigrationView(BaseView):
                             current = dest_name if side == "target" else (observed_name or self._side_database(side))
                             self._set_discovered_databases(side, names, current)
                         self._write(text)
+                        if success:
+                            self._migration_alert(
+                                f"{side.title()} connected successfully",
+                                text,
+                                success=True,
+                                height=320,
+                            )
+                        else:
+                            self._migration_alert(
+                                f"{side.title()} connection failed",
+                                text,
+                                success=False,
+                            )
 
                     self.after(0, show)
                     return
@@ -1281,6 +1425,7 @@ class MigrationView(BaseView):
                     self.target_status.configure(text=text)
                     self.target_identity_label.configure(text="Target identity was not verified.")
                 self._write(text)
+                self._migration_alert(f"{side.title()} connection failed", text, success=False, height=320)
 
             self.after(0, show_error)
 
@@ -1383,7 +1528,28 @@ class MigrationView(BaseView):
             say(f"Storing a dump of {dest} on the target server in {folder} ...")
             folder = folder.rstrip("/") or "/"
             stamp = time.strftime("%Y%m%d_%H%M%S")
-            if kind == MYSQL:
+            if kind == MONGODB:
+                # Never call pg_dump on a MongoDB host — use mongodump.
+                path = f"{folder}/{dest}_{stamp}"
+                found, tool, _err = run_ssh_command(command="command -v mongodump", timeout=30, **ssh)
+                tool = tool.strip().splitlines()[0] if found == 0 and tool.strip() else ""
+                if not tool:
+                    raise RuntimeError(
+                        "mongodump was not found on the MongoDB server. "
+                        "Install MongoDB Database Tools, or clear 'Store migrated copy on target server'."
+                    )
+                uri_auth = ""
+                if (server.username or "").strip():
+                    uri_auth = (
+                        f"--username={shlex.quote(server.username)} "
+                        f"--password={shlex.quote(server.password)} "
+                        f"--authenticationDatabase={shlex.quote(getattr(server, 'auth_database', None) or 'admin')} "
+                    )
+                dump_cmd = (
+                    f"{shlex.quote(tool)} --host=127.0.0.1 --port={int(server.port)} "
+                    f"{uri_auth}--db={shlex.quote(dest)} --out={shlex.quote(path)}"
+                )
+            elif kind == MYSQL:
                 path = f"{folder}/{dest}_{stamp}.sql"
                 found, tool, _err = run_ssh_command(command="command -v mysqldump", timeout=30, **ssh)
                 tool = tool.strip().splitlines()[0] if found == 0 and tool.strip() else ""
@@ -1394,7 +1560,7 @@ class MigrationView(BaseView):
                     f"-P {int(server.port)} -u {shlex.quote(server.username)} --single-transaction "
                     f"--routines --result-file={shlex.quote(path)} {shlex.quote(dest)}"
                 )
-            else:
+            elif kind == POSTGRESQL:
                 path = f"{folder}/{dest}_{stamp}.dump"
                 dump_cmd = build_pg_dump_remote_command(
                     pg_dump_path=resolve_remote_pg_dump_path(ssh),
@@ -1405,6 +1571,12 @@ class MigrationView(BaseView):
                     output_path=path,
                     database=dest,
                 )
+            else:
+                say(
+                    f"Store-on-target dump is not supported for {kind}. "
+                    "The migrated database is already on the target server."
+                )
+                return
             command = f"mkdir -p {shlex.quote(folder)} && {dump_cmd}"
             code, _out, err = run_ssh_command(command=command, timeout=3600, **ssh)
             if code != 0:
@@ -1453,6 +1625,7 @@ class MigrationView(BaseView):
             self._validated_key = None
             self._write(reason)
             self.status_label.configure(text="Validation blocked")
+            self._migration_alert("Validation blocked", reason, success=False)
             return
         self._run_read(preview=False)
 
@@ -1462,6 +1635,7 @@ class MigrationView(BaseView):
             self._plan = None
             self._write(reason)
             self.status_label.configure(text="Preview blocked")
+            self._migration_alert("Preview blocked", reason, success=False)
             return
         self._run_read(preview=True)
 
@@ -1476,13 +1650,99 @@ class MigrationView(BaseView):
             except Exception as exc:
                 self._plan = None
                 self._validated_key = None
-                self.after(0, lambda: self._write(f"Validation failed: {redact_text(str(exc))}"))
+                text = f"Validation failed: {redact_text(str(exc))}"
+                self.after(
+                    0,
+                    lambda: (
+                        self._write(text),
+                        self._migration_alert("Validation failed", text, success=False),
+                    ),
+                )
 
         threading.Thread(target=task, daemon=True).start()
 
     def _assess_and_show(self, source, target, target_kind, scope, strategy, batch, timeout, preview) -> None:
         source_kind = self._side_type("source")
-        if target_kind == MYSQL:
+        if is_mysql_outbound(source_kind, target_kind):
+            if target_kind == MONGODB:
+                report = assess_mysql_to_mongo(
+                    source.execute_query,
+                    list_databases=target.list_database_names,
+                    list_collections=lambda database: [item.get("name") for item in target.list_collections(database) if item.get("name")],
+                    get_version=target.get_version,
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_mongo_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+            else:
+                report = assess_mysql_to_sql(
+                    source.execute_query,
+                    target.execute_query,
+                    target_kind=target_kind,
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_sql_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+        elif is_mssql_outbound(source_kind, target_kind):
+            if target_kind == MONGODB:
+                report = assess_mssql_to_mongo(
+                    source.execute_query,
+                    list_databases=target.list_database_names,
+                    list_collections=lambda database: [item.get("name") for item in target.list_collections(database) if item.get("name")],
+                    get_version=target.get_version,
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_mongo_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+            elif target_kind == MYSQL:
+                report = assess_mssql_to_mysql(
+                    source.execute_query,
+                    target.execute_query,
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    backup=self._backup,
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_mysql_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+            else:
+                report = assess_mssql_to_sql(
+                    source.execute_query,
+                    target.execute_query,
+                    target_kind=target_kind,
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_sql_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+        elif target_kind == MYSQL:
             report = assess_pg_mysql(
                 source.execute_query,
                 target.execute_query,
@@ -1566,10 +1826,36 @@ class MigrationView(BaseView):
         key = self._form_state().plan_key()
         self._validated_key = key if report.ready else None
         self._plan = plan if preview and report.ready else None
+        dest_name = self.target_database.get().strip()
 
         def show() -> None:
             self._write(plan.text)
-            self.status_label.configure(text="Plan ready" if self._plan else ("Validated" if report.ready else "Validation blocked"))
+            if self._plan:
+                status = "Plan ready"
+            elif report.ready:
+                status = "Validated"
+            else:
+                status = "Validation blocked"
+            self.status_label.configure(text=status)
+            if report.ready:
+                title = "Preview plan ready" if preview else "Configuration validated"
+                detail = (
+                    f"{status}.\n"
+                    f"Destination: {dest_name or '(none)'}\n"
+                    f"Target type: {target_kind}\n\n"
+                    f"{(report.stop_reason or 'Ready to continue to the next step.').strip()}"
+                )
+                if preview and plan.text:
+                    detail = f"{detail}\n\n{plan.text[:900]}"
+                self._migration_alert(title, detail, success=True, height=360 if preview else 300)
+            else:
+                blocked = (report.stop_reason or plan.text or "Validation did not pass.").strip()
+                self._migration_alert(
+                    "Validation blocked",
+                    blocked,
+                    success=False,
+                    height=360,
+                )
 
         self.after(0, show)
 
@@ -1614,6 +1900,7 @@ class MigrationView(BaseView):
         reason = self._start_reason()
         if reason:
             self._write(reason)
+            self._migration_alert("Start Migration blocked", reason, success=False)
             return
         self._busy = True
         self._cancel = threading.Event()
@@ -1641,7 +1928,17 @@ class MigrationView(BaseView):
                         self._ensure_destination(probe, self._side_type("target"), dest)
                     with self._open_side("target", database=dest) as (_target_result, target):
                         engine = str(getattr(self._plan, "engine", "postgresql") or "postgresql")
-                        if engine == "postgresql_to_mysql":
+                        if engine in {"mysql_to_mssql", "mysql_to_oracle"}:
+                            result = self._run_mysql_out_sql_migration(source, target, target_kind)
+                        elif engine == "mysql_to_mongodb":
+                            result = self._run_mysql_out_mongo_migration(source, target, dest)
+                        elif engine == "mssql_to_oracle":
+                            result = self._run_mssql_out_sql_migration(source, target, target_kind)
+                        elif engine == "mssql_to_mongodb":
+                            result = self._run_mssql_out_mongo_migration(source, target, dest)
+                        elif engine == "mssql_to_mysql":
+                            result = self._run_mssql_out_mysql_migration(source, target)
+                        elif engine == "postgresql_to_mysql":
                             result = self._run_mysql_migration(source, target)
                         elif engine in {"postgresql_to_mssql", "postgresql_to_oracle"}:
                             result = self._run_sql_migration(source, target, target_kind)
@@ -1736,27 +2033,31 @@ class MigrationView(BaseView):
                     return int(mongo_db[table].estimated_document_count())
             else:
                 source_conn = source.open_connection()
+                if source_kind == MYSQL:
+                    fetch_batches = make_mysql_fetch_batches(source_conn)
+                    count_source = make_mysql_count_source(source.execute_query)
+                else:
 
-                def fetch_batches(table: str, columns: list[str], batch_size: int, cancel: threading.Event):
-                    quoted = ", ".join(_quote_source(source_kind, name) for name in columns)
-                    table_sql = _quote_source(source_kind, table)
-                    cursor = source_conn.cursor()
-                    try:
-                        cursor.execute(f"SELECT {quoted} FROM {table_sql}")
-                        while True:
-                            if cancel.is_set():
-                                return
-                            rows = cursor.fetchmany(batch_size)
-                            if not rows:
-                                return
-                            yield [tuple(row) for row in rows]
-                    finally:
-                        cursor.close()
+                    def fetch_batches(table: str, columns: list[str], batch_size: int, cancel: threading.Event):
+                        quoted = ", ".join(_quote_source(source_kind, name) for name in columns)
+                        table_sql = _quote_source(source_kind, table)
+                        cursor = source_conn.cursor()
+                        try:
+                            cursor.execute(f"SELECT {quoted} FROM {table_sql}")
+                            while True:
+                                if cancel.is_set():
+                                    return
+                                rows = cursor.fetchmany(batch_size)
+                                if not rows:
+                                    return
+                                yield [tuple(row) for row in rows]
+                        finally:
+                            cursor.close()
 
-                def count_source(table: str) -> int:
-                    rows = source.execute_query(f"SELECT COUNT(*) AS row_count FROM {_quote_source(source_kind, table)}")
-                    row = (rows or [{}])[0]
-                    return int(row.get("row_count") or row.get("ROW_COUNT") or row.get("COUNT(*)") or 0)
+                    def count_source(table: str) -> int:
+                        rows = source.execute_query(f"SELECT COUNT(*) AS row_count FROM {_quote_source(source_kind, table)}")
+                        row = (rows or [{}])[0]
+                        return int(row.get("row_count") or row.get("ROW_COUNT") or row.get("COUNT(*)") or 0)
 
             operator = getattr(self.connection, "username", "") or "operator"
             result = start_to_pg_migration(
@@ -1839,6 +2140,158 @@ class MigrationView(BaseView):
                     source_conn.close()
                 except Exception:
                     pass
+
+    def _run_mysql_out_sql_migration(self, source, target, target_kind: str) -> None:
+        source_conn = target_conn = None
+        try:
+            source_conn = source.open_connection()
+            target_conn = target.open_connection()
+            session = SqlTargetSession(target_conn, target_kind)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_sql_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=make_mysql_fetch_batches(source_conn),
+                target=session,
+                count_source=make_mysql_count_source(source.execute_query),
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self.after(0, lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            for conn in (source_conn, target_conn):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    def _run_mysql_out_mongo_migration(self, source, target, database: str) -> None:
+        source_conn = None
+        session = None
+        try:
+            source_conn = source.open_connection()
+            session = MongoTargetSession(target._get_client(), database)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_mongo_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=make_mysql_fetch_batches(source_conn),
+                target=session,
+                count_source=make_mysql_count_source(source.execute_query),
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self.after(0, lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            if session is not None:
+                session.close()
+            if source_conn is not None:
+                try:
+                    source_conn.close()
+                except Exception:
+                    pass
+
+    def _run_mssql_out_sql_migration(self, source, target, target_kind: str) -> None:
+        source_conn = target_conn = None
+        try:
+            source_conn = source.open_connection()
+            target_conn = target.open_connection()
+            session = SqlTargetSession(target_conn, target_kind)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_sql_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=make_mssql_fetch_batches(source_conn),
+                target=session,
+                count_source=make_mssql_count_source(source.execute_query),
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self.after(0, lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            for conn in (source_conn, target_conn):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    def _run_mssql_out_mongo_migration(self, source, target, database: str) -> None:
+        source_conn = None
+        session = None
+        try:
+            source_conn = source.open_connection()
+            session = MongoTargetSession(target._get_client(), database)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_mongo_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=make_mssql_fetch_batches(source_conn),
+                target=session,
+                count_source=make_mssql_count_source(source.execute_query),
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self.after(0, lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            if session is not None:
+                session.close()
+            if source_conn is not None:
+                try:
+                    source_conn.close()
+                except Exception:
+                    pass
+
+    def _run_mssql_out_mysql_migration(self, source, target) -> None:
+        source_conn = target_conn = None
+        try:
+            source_conn = source.open_connection()
+            target_conn = target.open_connection()
+            session = _MysqlSession(target_conn)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_mysql_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=make_mssql_fetch_batches(source_conn),
+                target=session,
+                count_source=make_mssql_count_source(source.execute_query),
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self.after(0, lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            for conn in (source_conn, target_conn):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     def _run_sql_migration(self, source, target, target_kind: str) -> None:
         source_conn = target_conn = None
@@ -1960,12 +2413,29 @@ class MigrationView(BaseView):
             self._write(f"{item.name}: {item.action}. {item.detail}")
         if result.status in {"Partially completed", "Cancelled", "Verification failed"}:
             self._write("Reconcile the interrupted operation before retrying the same target. This page does not rerun it automatically.")
+        dest = self.target_database.get().strip()
+        counts = self._count_text()
+        detail = (
+            f"Status: {result.status}\n"
+            f"Destination: {dest or '(none)'}\n"
+            f"{counts}\n\n"
+            f"{(result.summary or '').strip()}"
+        )
+        success = result.status == "Completed and verified"
+        # All-skipped / warnings are not a successful data load on MongoDB/SQL targets.
+        self._migration_alert(
+            "Migration finished" if result.status.startswith("Completed") else "Migration did not complete cleanly",
+            detail,
+            success=success,
+            height=340,
+        )
 
     def _show_failure(self, message: str) -> None:
         self._busy = False
         self._set_progress(0)
         self.status_label.configure(text="Failed")
         self._write(f"Migration failed: {message}")
+        self._migration_alert("Migration failed", message, success=False, height=320)
 
     def _on_progress(self, done: float, total: int, message: str) -> None:
         self._done = done

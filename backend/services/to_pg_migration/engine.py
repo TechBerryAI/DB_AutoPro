@@ -1,13 +1,14 @@
-"""Copy mapped tables into PostgreSQL with parameterized inserts."""
+"""Copy mapped tables into PostgreSQL with bulk COPY (fallback: parameterized inserts)."""
 
 from __future__ import annotations
 
+import io
 import threading
 from dataclasses import dataclass, field
 
 from backend.services.mysql_patch.redaction import redact_text
 from backend.services.pg_migration.precheck import SCOPE_DATA, SCOPE_SCHEMA, STRATEGY_REPLACE, STRATEGY_SKIP
-from backend.services.to_pg_migration.mapping import adapt_value, quote_pg
+from backend.services.to_pg_migration.mapping import adapt_value, format_copy_rows, quote_pg
 from backend.services.to_pg_migration.schema import TableSpec, create_table_sql, drop_table_sql, insert_sql
 
 
@@ -49,6 +50,7 @@ def run_to_pg_migration(
     committed: list[str] = []
     total = len(specs)
     done = 0
+    use_copy = hasattr(target, "copy_rows")
     for spec in specs:
         if cancel.is_set():
             return _finish("Cancelled", "Cancellation was requested before this table. Committed PostgreSQL tables were not rolled back.", outcomes, migration_id)
@@ -68,9 +70,10 @@ def run_to_pg_migration(
                 committed.append(spec.name)
             inserted = 0
             if scope != SCOPE_SCHEMA:
+                column_names = [column.name for column in spec.columns]
                 statement = insert_sql(spec)
                 pending = 0
-                for batch in fetch_batches(spec.name, [column.name for column in spec.columns], batch_size, cancel):
+                for batch in fetch_batches(spec.name, column_names, batch_size, cancel):
                     if cancel.is_set():
                         target.rollback()
                         outcomes.append(Outcome(spec.name, "rolled_back", "The open insert was rolled back."))
@@ -80,7 +83,10 @@ def run_to_pg_migration(
                         for row in batch
                     ]
                     if values:
-                        target.executemany(statement, values)
+                        if use_copy:
+                            target.copy_rows(spec.name, column_names, values)
+                        else:
+                            target.executemany(statement, values)
                         inserted += len(values)
                         pending += sum(len(str(item)) if item is not None else 0 for row in values for item in row)
                     if pending >= COMMIT_BYTES:
@@ -139,7 +145,7 @@ def _finish(status: str, summary: str, outcomes: list[Outcome], migration_id: st
 
 
 class PostgresTargetSession:
-    """PostgreSQL statements for one inbound migration."""
+    """PostgreSQL statements for one inbound migration (bulk COPY preferred)."""
 
     def __init__(self, connection) -> None:
         self._connection = connection
@@ -151,6 +157,16 @@ class PostgresTargetSession:
     def executemany(self, sql: str, rows) -> None:
         with self._connection.cursor() as cursor:
             cursor.executemany(sql, rows)
+
+    def copy_rows(self, table: str, columns: list[str], rows) -> None:
+        """Load one batch with ``COPY FROM STDIN`` (much faster than executemany)."""
+        if not rows:
+            return
+        column_sql = ", ".join(quote_pg(name) for name in columns)
+        sql = f"COPY {quote_pg(table)} ({column_sql}) FROM STDIN WITH (FORMAT text, NULL '\\N')"
+        payload = format_copy_rows(list(rows))
+        with self._connection.cursor() as cursor:
+            cursor.copy_expert(sql, io.StringIO(payload))
 
     def query(self, sql: str, params=None) -> list[dict]:
         with self._connection.cursor() as cursor:

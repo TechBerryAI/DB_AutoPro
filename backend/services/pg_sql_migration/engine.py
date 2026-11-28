@@ -45,7 +45,14 @@ def run_pg_sql_migration(
     cancel: threading.Event,
     migration_id: str,
     on_progress=None,
+    source_label: str = "PostgreSQL",
+    adapter=None,
 ) -> SqlMigrationRun:
+    """Copy specs into SQL Server or Oracle.
+
+    ``adapter(value, column)`` converts one source value. The default converts
+    PostgreSQL values; other sources (for example MySQL) pass their own.
+    """
     kind = _norm(target_kind)
     label = "SQL Server" if kind == MSSQL else "Oracle"
     outcomes: list[Outcome] = []
@@ -80,10 +87,16 @@ def run_pg_sql_migration(
                         _end_identity(kind, target, spec, identity_on)
                         outcomes.append(Outcome(spec.name, "rolled_back", "The open insert was rolled back."))
                         return _finish("Cancelled", f"Cancellation stopped the open {label} insert. Earlier committed tables were not rolled back.", outcomes, migration_id)
-                    values = [
-                        tuple(adapt_value(value, column.target_type) for value, column in zip(row, spec.columns))
-                        for row in batch
-                    ]
+                    if adapter is None:
+                        values = [
+                            tuple(adapt_value(value, column.target_type) for value, column in zip(row, spec.columns))
+                            for row in batch
+                        ]
+                    else:
+                        values = [
+                            tuple(adapter(value, column) for value, column in zip(row, spec.columns))
+                            for row in batch
+                        ]
                     if values:
                         target.executemany(statement, values)
                         inserted += len(values)
@@ -124,7 +137,7 @@ def run_pg_sql_migration(
     if mismatched:
         return _finish("Verification failed", "Row counts do not match for: " + ", ".join(mismatched) + ".", outcomes, migration_id)
     status = "Completed with warnings" if any(item.action in {"skipped", "dropped"} for item in outcomes) else "Completed and verified"
-    summary = f"{label} row counts match the PostgreSQL source." if status == "Completed and verified" else f"The {label} migration finished with tables skipped or replaced."
+    summary = f"{label} row counts match the {source_label} source." if status == "Completed and verified" else f"The {label} migration finished with tables skipped or replaced."
     if scope == SCOPE_SCHEMA and status == "Completed and verified":
         summary = f"{label} tables were created. No rows were copied."
     return _finish(status, summary, outcomes, migration_id)

@@ -167,11 +167,41 @@ def _friendly_error(exc: Exception, connection: ConnectionResult | None = None) 
             "connect without Postgres SSL — retry Connect. For a direct (non-SSH) link, "
             "the server must either enable SSL or allow non-SSL clients."
         )
-    if "Connection refused" in message:
+    if (
+        "error reading ssh protocol banner" in message.lower()
+        or "protocol banner" in message.lower()
+        or "10054" in message.lower()
+        or "forcibly closed" in message.lower()
+    ):
+        host = connection.host if connection else "the server"
+        engine = connection.db_type.value if connection else "database"
+        return (
+            f"The server is not connecting ({engine} @ {host}).\n\n"
+            "SSH to the Linux host failed before a database login could start "
+            "(SSH protocol banner / connection reset).\n"
+            "Check that the server is online, port 22 is open, and the SSH service "
+            "(sshd) is running. Then retry Connect."
+        )
+    if "sha256_password requires ssl" in message.lower():
         return (
             f"{message}\n\n"
-            "Check that PostgreSQL is running on the server, port 5432 is open in the firewall, "
-            "and listen_addresses in postgresql.conf allows remote connections."
+            "This MySQL user requires SSL. Enable SSL for the connection, or change "
+            "the MySQL user to caching_sha2_password / mysql_native_password if your "
+            "server allows non-SSL logins."
+        )
+    if "Connection refused" in message:
+        engine = connection.db_type.value if connection else "database"
+        port_hint = {
+            "postgresql": "5432",
+            "mysql": "3306",
+            "mongodb": "27017",
+            "oracle": "1521",
+            "mssql": "1433",
+        }.get(engine, "the database port")
+        return (
+            f"{message}\n\n"
+            f"Check that {engine} is running on the server, port {port_hint} is open "
+            "in the firewall, and remote connections are allowed."
         )
     if "authentication failed" in message.lower() or "authenticationfailed" in message.lower():
         if connection and connection.db_type == DatabaseType.MONGODB:

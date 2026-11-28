@@ -101,12 +101,16 @@ class BackupService:
             _track_progress(0.1, "Preparing backup...")
 
             self._validate_backup_mode(request)
+            if request.db_type == DatabaseType.MSSQL:
+                self._create_mssql_backup(request, result, _track_progress)
+                audit.log("backup", user, result.output_path or request.profile, "success", result.details)
+                logger.info("SQL Server backup completed: %s", result.output_path)
+                return result
             output_path = self._resolve_output_path(request)
             handlers = {
                 DatabaseType.POSTGRESQL: self._backup_postgresql,
                 DatabaseType.MYSQL: self._backup_mysql,
                 DatabaseType.MONGODB: self._backup_mongodb,
-                DatabaseType.MSSQL: self._backup_mssql,
                 DatabaseType.ORACLE: self._backup_oracle,
             }
             handler = handlers.get(request.db_type)
@@ -166,11 +170,32 @@ class BackupService:
 
             result.status = OperationStatus.COMPLETED
             result.message = "Backup completed successfully"
-            result.output_path = str(final_path)
+            # Keep Linux paths POSIX even when this PC is Windows.
+            result.output_path = (
+                final_path.as_posix()
+                if remote
+                else str(final_path)
+            )
             result.completed_at = datetime.now(timezone.utc)
             if remote:
-                result.message = f"Remote backup completed on Linux server: {final_path}"
+                result.message = (
+                    f"Remote backup completed on Linux server: {result.output_path}"
+                )
                 size_bytes = 0
+                try:
+                    from backend.services.ssh_client import (
+                        remote_file_size,
+                        ssh_options_for_backup,
+                    )
+
+                    conn = resolve_connection(request.profile)
+                    ssh = ssh_options_for_backup(request, conn)
+                    if ssh and result.output_path:
+                        size_bytes = int(
+                            remote_file_size(ssh, result.output_path) or 0
+                        )
+                except Exception:
+                    size_bytes = 0
             else:
                 size_bytes = (
                     sum(f.stat().st_size for f in final_path.rglob("*") if f.is_file())
@@ -241,10 +266,14 @@ class BackupService:
                 from backend.models.schemas import PgDumpFormat
 
                 if request.method == BackupMethod.PG_DUMPALL:
-                    return Path(f"{request.db_type.value}_cluster_full_{timestamp}.sql")
-                if resolve_pg_dump_format(request) == PgDumpFormat.DIRECTORY:
+                    return Path(f"all_db_backup_{timestamp}.sql")
+                fmt = resolve_pg_dump_format(request)
+                if fmt == PgDumpFormat.DIRECTORY:
                     return Path(f"{request.db_type.value}_{db_name}_full_{timestamp}")
-                ext = resolve_pg_file_extension(request) or "dump"
+                # Keep extension aligned with format (plain→.sql, custom→.dump).
+                ext = resolve_pg_file_extension(request) or (
+                    "sql" if fmt == PgDumpFormat.PLAIN else "dump"
+                )
                 return Path(f"{request.db_type.value}_{db_name}_full_{timestamp}.{ext}")
             if request.db_type == DatabaseType.MYSQL:
                 return Path(f"{request.db_type.value}_{db_name}_full_{timestamp}.sql")
@@ -277,6 +306,8 @@ class BackupService:
 
             folder = remote_backup_folder_name(request.backup_folder_name, db_name)
             return base_dir / folder
+        if request.method == BackupMethod.PG_DUMPALL:
+            return base_dir / f"all_db_backup_{timestamp}.sql"
 
         if (
             request.db_type == DatabaseType.POSTGRESQL
@@ -548,7 +579,8 @@ class BackupService:
         if progress_callback:
             progress_callback(0.25, f"Using mongodump: {mongodump_path}")
 
-        backup_root = request.remote_output_dir or ssh.get("remote_backup_dir") or "/mnt/backup"
+        selected_dir = (request.remote_output_dir or "").strip()
+        backup_root = selected_dir or ssh.get("remote_backup_dir") or ""
         opts = conn.extra_options or {}
         auth_db = opts.get("auth_source") or opts.get("authSource") or "admin"
         db = self._mongo_target_database(request)
@@ -560,7 +592,11 @@ class BackupService:
         from backend.services.ssh_client import ensure_remote_backup_dir
 
         try:
-            backup_root = ensure_remote_backup_dir(ssh, backup_root)
+            backup_root = ensure_remote_backup_dir(
+                ssh,
+                backup_root or None,
+                allow_fallback=not bool(selected_dir),
+            )
         except RuntimeError as exc:
             raise BackupError(str(exc)) from exc
 
@@ -605,77 +641,92 @@ class BackupService:
         if progress_callback:
             progress_callback(1.0, "Remote backup completed")
 
-        return Path(remote_out)
+        from backend.services.ssh_client import remote_posix_path
 
-    def _backup_mssql(
+        return remote_posix_path(remote_out)
+
+    def _create_mssql_backup(
         self,
         request: BackupRequest,
-        output_path: Path,
-        progress_callback: Callable[[float, str], None] | None,
-    ) -> Path:
-        import shlex
-
-        from backend.services.ssh_client import _ssh_kwargs, run_ssh_command, ssh_options_for_backup
+        result: OperationResult,
+        track: Callable[[float, str], None],
+    ) -> None:
+        """Native SQL Server BACKUP DATABASE / BACKUP LOG run by the server itself."""
+        from backend.services.mssql_native import (
+            MssqlBackupOptions,
+            MssqlNativeError,
+            run_mssql_backup,
+        )
 
         conn = resolve_connection(request.profile)
-        db = request.database or conn.database
-        ssh = ssh_options_for_backup(request, conn)
-
-        if request.use_remote_exec:
-            if not ssh:
-                raise BackupError(
-                    "Saving on the Linux server requires SSH on the connection. "
-                    "Enable SSH Tunnel and reconnect."
-                )
-            backup_root = (
-                request.remote_output_dir or ssh.get("remote_backup_dir") or "/mnt/backup"
-            ).rstrip("/")
-            remote_name = output_path.name if output_path.suffix else f"{output_path.name}.bak"
-            if progress_callback:
-                progress_callback(0.2, "Running SQL Server backup on Linux host...")
-            from backend.services.ssh_client import ensure_remote_backup_dir
-
-            try:
-                backup_root = ensure_remote_backup_dir(ssh, backup_root)
-            except RuntimeError as exc:
-                raise BackupError(str(exc)) from exc
-            backup_file = f"{backup_root}/{remote_name}"
-            sql = f"BACKUP DATABASE [{db}] TO DISK = N'{backup_file}' WITH FORMAT, INIT"
-            # Prefer sqlcmd on the Linux SQL Server host.
-            cmd = (
-                f"bash -lc {shlex.quote(f'sqlcmd -S localhost -Q {shlex.quote(sql)}')}"
-            )
-            code, out, err = run_ssh_command(command=cmd, timeout=3600, **_ssh_kwargs(ssh))
-            if code != 0:
-                detail = (err or out or "").strip() or f"exit {code}"
-                raise BackupError(f"Remote SQL Server backup failed: {detail}")
-            if progress_callback:
-                progress_callback(0.95, f"Backup saved on Linux server: {backup_file}")
-            return Path(backup_file)
-
-        if request.backup_mode == BackupMode.INCREMENTAL:
-            backup_file = str(output_path.with_suffix(".trn"))
-            sql = f"BACKUP LOG [{db}] TO DISK = N'{backup_file}'"
-        elif request.backup_mode == BackupMode.DIFFERENTIAL:
-            chain = load_chain(output_path.parent, request)
-            if not chain.get("full"):
-                raise BackupError(
-                    "Run a Full backup first before a differential backup."
-                )
-            backup_file = str(output_path.with_suffix(".bak"))
-            sql = f"BACKUP DATABASE [{db}] TO DISK = N'{backup_file}' WITH DIFFERENTIAL, INIT"
-        else:
-            backup_file = str(output_path.with_suffix(".bak"))
-            sql = f"BACKUP DATABASE [{db}] TO DISK = N'{backup_file}' WITH FORMAT, INIT"
-        connector = get_connector(DatabaseType.MSSQL, request.profile)
-        connector.execute_script(sql)
-        record_backup(
-            output_path.parent,
-            request,
-            {"path": backup_file, "database": db},
-            request.backup_mode,
+        database = (request.database or conn.database or "").strip()
+        raw = (request.output_path or request.local_output_dir or "").strip()
+        is_file = raw.lower().endswith((".bak", ".trn", ".bkp"))
+        options = MssqlBackupOptions(
+            database=database,
+            mode=request.backup_mode,
+            path=raw if is_file else "",
+            folder="" if is_file else raw,
+            compression=request.mssql_compression,
+            checksum=request.mssql_checksum,
+            copy_only=request.mssql_copy_only,
+            verify=request.mssql_verify,
         )
-        return Path(backup_file)
+        try:
+            outcome = run_mssql_backup(conn, options, progress=track)
+        except MssqlNativeError as exc:
+            raise BackupError(str(exc)) from exc
+
+        result.status = OperationStatus.COMPLETED
+        result.message = f"{outcome.kind} backup of {outcome.database} completed on the SQL Server machine."
+        result.output_path = outcome.path
+        result.completed_at = datetime.now(timezone.utc)
+        result.details = {
+            "size_bytes": outcome.size_bytes,
+            "method": request.method.value,
+            "backup_mode": request.backup_mode.value,
+            "category": BackupCategory.PHYSICAL.value,
+            "db_type": request.db_type.value,
+            "remote": False,
+            "server_side": True,
+            "profile": request.profile,
+            "database": outcome.database,
+            "progress": 1.0,
+            "verified": outcome.verified,
+            "compressed": outcome.compressed,
+            "checksum": outcome.checksum,
+            "copy_only": outcome.copy_only,
+            "summary": outcome.summary_lines(),
+        }
+
+    def mssql_server_info(self, profile: str = "default") -> dict:
+        """Default backup folder, edition and locality of the connected SQL Server."""
+        from backend.services.mssql_native import MssqlNativeError, describe_server
+
+        try:
+            return describe_server(resolve_connection(profile))
+        except MssqlNativeError as exc:
+            raise BackupError(str(exc)) from exc
+
+    def list_mssql_backups(
+        self, profile: str = "default", database: str | None = None, limit: int = 50
+    ) -> list[dict]:
+        """Recent disk backups recorded by SQL Server (msdb), newest first."""
+        from backend.services.mssql_native import MssqlNativeError, list_backup_history
+
+        try:
+            return list_backup_history(resolve_connection(profile), database, limit=limit)
+        except MssqlNativeError as exc:
+            raise BackupError(str(exc)) from exc
+
+    def list_mssql_directory(self, profile: str = "default", path: str = "") -> dict:
+        """List folders/files on the SQL Server machine for the Backup path picker."""
+        from backend.services.mssql_native import MssqlNativeError, list_server_directory
+
+        try:
+            return list_server_directory(resolve_connection(profile), path)
+        except MssqlNativeError as exc:
+            raise BackupError(str(exc)) from exc
 
     def _backup_oracle(
         self,

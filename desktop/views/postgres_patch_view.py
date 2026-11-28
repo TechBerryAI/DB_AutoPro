@@ -18,11 +18,11 @@ from backend.services.postgres_patch.workflow import (
     format_operator_review,
     run_reviewed_patch,
 )
-from desktop.design_system import primary_button, secondary_button
-from desktop.ops_widgets import page_header
+from desktop.design_system import card, primary_button, secondary_button
 from desktop.postgres_patch_flow import execution_block_reason
 from desktop.theme import ThemeManager, themed_scrollable_frame
 from desktop.views.base_view import BaseView
+from desktop.win_widgets import win_check, win_entry, win_page_header
 
 
 class PostgresPatchView(BaseView):
@@ -54,156 +54,203 @@ class PostgresPatchView(BaseView):
         self._sync_buttons()
 
     def _build(self) -> None:
+        # Windows 10 PostgreSQL Patching — style only; workflow unchanged.
+        self.configure(fg_color=self.theme.c("bg_dialog"))
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
-        scroll = themed_scrollable_frame(self, self.theme)
-        scroll.grid(row=0, column=0, sticky="nsew", padx=24, pady=(16, 12))
+        scroll = themed_scrollable_frame(self, self.theme, fg_color=self.theme.c("bg_dialog"))
+        scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         scroll.grid_columnconfigure(0, weight=1)
-        page_header(
+        win_page_header(
             scroll,
             self.theme,
             "Patching",
-            subtitle="Run administrator checks, review a SQL patch, then execute it. This page does not install packages.",
-            pady=(0, 12),
-        )
+            subtitle=(
+                "Run administrator checks, review a SQL patch, then execute it. "
+                "This page does not install packages."
+            ),
+        ).pack(anchor="w", fill="x", pady=(0, 8))
 
-        self._section_title(scroll, "Connection Overview")
-        form = self.card_frame(scroll)
-        form.pack(fill="x", pady=(0, 12))
+        form_shell, form = card(scroll, self.theme, title="Connection Overview")
+        form_shell.pack(fill="x", pady=(0, 8))
         form.grid_columnconfigure(1, weight=1)
-        self._label(form, "Connection").grid(row=0, column=0, padx=16, pady=10, sticky="w")
+        self._label(form, "Connection").grid(row=0, column=0, padx=(0, 8), pady=4, sticky="e")
         self.connection_label = ctk.CTkLabel(
             form,
             text="",
-            font=ctk.CTkFont(size=13),
+            font=self.theme.font(9),
             text_color=self.theme.c("text_primary"),
             anchor="w",
         )
-        self.connection_label.grid(row=0, column=1, padx=16, pady=10, sticky="ew")
+        self.connection_label.grid(row=0, column=1, pady=4, sticky="ew")
 
-        self._section_title(scroll, "Administration Checks")
-        checks = self.card_frame(scroll)
-        checks.pack(fill="x", pady=(0, 8))
+        checks_shell, checks = card(scroll, self.theme, title="Administration Checks")
+        checks_shell.pack(fill="x", pady=(0, 8))
         self.check_button = primary_button(
-            checks, self.theme, text="Run Administration Checks", command=self._start_checks
+            checks,
+            self.theme,
+            text="Run Administration Checks",
+            command=self._start_checks,
+            width=180,
         )
-        self.check_button.pack(anchor="w", padx=16, pady=16)
-        self.results = self._textbox(scroll, "Run administration checks after PostgreSQL is connected.")
+        self.check_button.pack(anchor="w", pady=(0, 4))
+        self.results = self._textbox(
+            scroll, "Run administration checks after PostgreSQL is connected.", title="Check results"
+        )
 
-        self._section_title(scroll, "SQL Patch")
-        patch = self.card_frame(scroll)
-        patch.pack(fill="x", pady=(12, 8))
+        patch_shell, patch = card(scroll, self.theme, title="SQL Patch")
+        patch_shell.pack(fill="x", pady=(0, 8))
         patch.grid_columnconfigure(1, weight=1)
-        self._label(patch, "SQL file").grid(row=0, column=0, padx=16, pady=10, sticky="w")
-        path_row = ctk.CTkFrame(patch, fg_color="transparent")
-        path_row.grid(row=0, column=1, padx=16, pady=10, sticky="ew")
+        self._label(patch, "SQL file").grid(row=0, column=0, padx=(0, 8), pady=4, sticky="e")
+        path_row = self._transparent(patch)
+        path_row.grid(row=0, column=1, pady=4, sticky="ew")
         path_row.grid_columnconfigure(0, weight=1)
-        self.sql_file = ctk.CTkEntry(path_row, placeholder_text="Path to a .sql patch file")
+        self.sql_file = win_entry(
+            path_row, self.theme, placeholder="Path to a .sql patch file", width=320
+        )
         self.sql_file.grid(row=0, column=0, sticky="ew")
         self.sql_file.bind("<KeyRelease>", self._on_sql_changed)
-        secondary_button(path_row, self.theme, text="Browse", command=self._browse, width=90).grid(
+        secondary_button(path_row, self.theme, text="Browse", command=self._browse, width=75).grid(
             row=0, column=1, padx=(8, 0)
         )
-        self._label(patch, "Description").grid(row=1, column=0, padx=16, pady=10, sticky="w")
-        self.description = ctk.CTkEntry(patch, placeholder_text="Optional note for patch history")
-        self.description.grid(row=1, column=1, padx=16, pady=10, sticky="ew")
+        self._label(patch, "Description").grid(row=1, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.description = win_entry(
+            patch, self.theme, placeholder="Optional note for patch history", width=320
+        )
+        self.description.grid(row=1, column=1, pady=4, sticky="ew")
         self.description.bind("<KeyRelease>", self._on_sql_changed)
         self.validate_button = secondary_button(
-            patch, self.theme, text="Validate SQL File", command=self._start_validate
+            patch, self.theme, text="Validate SQL File", command=self._start_validate, width=130
         )
-        self.validate_button.grid(row=2, column=0, columnspan=2, padx=16, pady=(0, 8), sticky="w")
+        self.validate_button.grid(row=2, column=0, columnspan=2, pady=(8, 4), sticky="w")
         self.repeat_var = ctk.BooleanVar(value=False)
-        self.repeat_box = ctk.CTkCheckBox(
+        self.repeat_box = win_check(
             patch,
+            self.theme,
             text="Run this completed patch again",
             variable=self.repeat_var,
             command=self._on_execution_option,
-            text_color=self.theme.c("text_primary"),
         )
-        self.repeat_box.grid(row=3, column=0, columnspan=2, padx=16, pady=(0, 4), sticky="w")
+        self.repeat_box.grid(row=3, column=0, columnspan=2, pady=(4, 2), sticky="w")
         self.nontx_var = ctk.BooleanVar(value=False)
-        self.nontx_box = ctk.CTkCheckBox(
+        self.nontx_box = win_check(
             patch,
+            self.theme,
             text="This script cannot be rolled back automatically. Run it anyway.",
             variable=self.nontx_var,
             command=self._on_execution_option,
-            text_color=self.theme.c("text_primary"),
         )
-        self.nontx_box.grid(row=4, column=0, columnspan=2, padx=16, pady=(0, 4), sticky="w")
+        self.nontx_box.grid(row=4, column=0, columnspan=2, pady=2, sticky="w")
         self.reconcile_var = ctk.BooleanVar(value=False)
-        self.reconcile_box = ctk.CTkCheckBox(
+        self.reconcile_box = win_check(
             patch,
+            self.theme,
             text="I reconciled the interrupted run. Do not start it automatically.",
             variable=self.reconcile_var,
             command=self._on_execution_option,
-            text_color=self.theme.c("text_primary"),
         )
-        self.reconcile_box.grid(row=5, column=0, columnspan=2, padx=16, pady=(0, 16), sticky="w")
-        self.patch_preview = self._textbox(scroll, "Validate a SQL file to see its name, checksum, and preview.")
+        self.reconcile_box.grid(row=5, column=0, columnspan=2, pady=(2, 4), sticky="w")
+        self.patch_preview = self._textbox(
+            scroll,
+            "Validate a SQL file to see its name, checksum, and preview.",
+            title="Patch preview",
+        )
 
-        self._section_title(scroll, "Review")
-        review = self.card_frame(scroll)
-        review.pack(fill="x", pady=(12, 8))
-        self.review_button = secondary_button(review, self.theme, text="Open Review", command=self._open_review)
-        self.review_button.pack(anchor="w", padx=16, pady=(16, 8))
+        review_shell, review = card(scroll, self.theme, title="Review")
+        review_shell.pack(fill="x", pady=(0, 8))
+        self.review_button = secondary_button(
+            review, self.theme, text="Open Review", command=self._open_review, width=100
+        )
+        self.review_button.pack(anchor="w", pady=(0, 6))
         self.confirm_var = ctk.BooleanVar(value=False)
-        self.confirm_box = ctk.CTkCheckBox(
+        self.confirm_box = win_check(
             review,
-            text="I am the signed-in operator and I confirm this SQL patch. A separate approver is not recorded.",
+            self.theme,
+            text=(
+                "I am the signed-in operator and I confirm this SQL patch. "
+                "A separate approver is not recorded."
+            ),
             variable=self.confirm_var,
             command=self._sync_buttons,
-            text_color=self.theme.c("text_primary"),
         )
-        self.confirm_box.pack(anchor="w", padx=16, pady=(0, 16))
-        self.review_box = self._textbox(scroll, "Open the review after the SQL file is valid.")
+        self.confirm_box.pack(anchor="w", pady=(0, 4))
+        self.review_box = self._textbox(
+            scroll, "Open the review after the SQL file is valid.", title="Review details"
+        )
 
-        self._section_title(scroll, "Execution and Verification")
-        execution = self.card_frame(scroll)
-        execution.pack(fill="x", pady=(12, 8))
-        self.execute_button = primary_button(execution, self.theme, text="Execute Patch", command=self._start_execute)
-        self.execute_button.pack(anchor="w", padx=16, pady=(16, 8))
+        execution_shell, execution = card(scroll, self.theme, title="Execution and Verification")
+        execution_shell.pack(fill="x", pady=(0, 8))
+        self.execute_button = primary_button(
+            execution, self.theme, text="Execute Patch", command=self._start_execute, width=110
+        )
+        self.execute_button.pack(anchor="w", pady=(0, 6))
         self.reason_label = ctk.CTkLabel(
             execution,
             text="",
             justify="left",
             anchor="w",
+            font=self.theme.font(8),
             text_color=self.theme.c("text_secondary"),
         )
-        self.reason_label.pack(fill="x", padx=16, pady=(0, 16))
-        self.execution_box = self._textbox(scroll, "Execution status and verification status appear here.")
-
-        self._section_title(scroll, "Patch History")
-        history_actions = ctk.CTkFrame(scroll, fg_color="transparent")
-        history_actions.pack(fill="x", pady=(0, 8))
-        secondary_button(history_actions, self.theme, text="Refresh History", command=self._show_history).pack(
-            side="left"
+        self.reason_label.pack(fill="x", pady=(0, 4))
+        self.execution_box = self._textbox(
+            scroll,
+            "Execution status and verification status appear here.",
+            title="Execution status",
         )
-        self.history_box = self._textbox(scroll, "Recorded PostgreSQL administration patches appear here.")
+
+        history_shell, history_body = card(scroll, self.theme, title="Patch History")
+        history_shell.pack(fill="x", pady=(0, 8))
+        secondary_button(
+            history_body, self.theme, text="Refresh History", command=self._show_history, width=120
+        ).pack(anchor="w", pady=(0, 6))
+        self.history_box = self._textbox(
+            history_body,
+            "Recorded PostgreSQL administration patches appear here.",
+            pack_in_card=True,
+        )
         self._show_connection()
         self._show_history()
         self._sync_buttons()
 
-    def _section_title(self, parent, text: str) -> None:
-        ctk.CTkLabel(
-            parent,
-            text=text,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=self.theme.c("text_primary"),
-            anchor="w",
-        ).pack(fill="x", pady=(8, 6))
+    def _transparent(self, parent) -> ctk.CTkFrame:
+        return ctk.CTkFrame(parent, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
 
     def _label(self, parent, text: str) -> ctk.CTkLabel:
         return ctk.CTkLabel(
             parent,
-            text=text,
-            font=ctk.CTkFont(size=12),
-            text_color=self.theme.c("text_secondary"),
-            anchor="w",
+            text=text if text.endswith(":") else f"{text}:",
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            width=120,
+            anchor="e",
         )
 
-    def _textbox(self, parent, placeholder: str) -> ctk.CTkTextbox:
-        box = ctk.CTkTextbox(parent, height=160, activate_scrollbars=True)
-        box.pack(fill="x", pady=(0, 8))
+    def _textbox(
+        self,
+        parent,
+        placeholder: str,
+        *,
+        title: str | None = None,
+        pack_in_card: bool = False,
+    ) -> ctk.CTkTextbox:
+        host = parent
+        if title and not pack_in_card:
+            shell, body = card(parent, self.theme, title=title)
+            shell.pack(fill="x", pady=(0, 8))
+            host = body
+        box = ctk.CTkTextbox(
+            host,
+            height=140,
+            activate_scrollbars=True,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_entry"),
+            fg_color=self.theme.c("surface"),
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9, mono=True),
+        )
+        box.pack(fill="x", pady=(0, 0 if pack_in_card else 0))
         box.insert("end", placeholder)
         box.configure(state="disabled")
         return box

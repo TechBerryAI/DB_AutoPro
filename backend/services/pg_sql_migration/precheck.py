@@ -23,6 +23,36 @@ from backend.services.pg_sql_migration.schema import TableSpec, load_table
 SOURCE_IDENTITY_SQL = "SELECT version() AS version, current_database() AS database_name"
 
 
+@dataclass(frozen=True)
+class SqlSourceProfile:
+    """How a source engine plugs into the SQL Server / Oracle precheck."""
+
+    label: str
+    engine_prefix: str
+    identity_sql: str
+    version_ok: object  # callable(version_text) -> bool
+    list_tables: object  # callable(source_query) -> list[str]
+    load_table: object  # callable(kind, source_query, name) -> TableSpec
+    tables_word: str = "tables"
+    require_database: bool = False
+    value_adapter: object = None  # callable(kind) -> callable(value, column)
+
+
+def _pg_tables(source_query) -> list[str]:
+    return [str(row.get("table_name")) for row in source_query(PUBLIC_TABLES_SQL)]
+
+
+POSTGRESQL_SOURCE = SqlSourceProfile(
+    label="PostgreSQL",
+    engine_prefix="postgresql",
+    identity_sql=SOURCE_IDENTITY_SQL,
+    version_ok=lambda version: "postgresql" in version.lower(),
+    list_tables=_pg_tables,
+    load_table=load_table,
+    tables_word="public tables",
+)
+
+
 @dataclass
 class Check:
     code: str
@@ -49,6 +79,9 @@ class PgSqlPrecheck:
     dest_will_create: bool = False
     target_kind: str = ""
     engine: str = ""
+    # Other source engines (for example MySQL) reuse this report and copy engine.
+    source_label: str = "PostgreSQL"
+    value_adapter: object = None
 
 
 def assess_pg_sql(
@@ -64,10 +97,18 @@ def assess_pg_sql(
     batch_size: int,
     statement_timeout_ms: int,
     expected_database: str | None = None,
+    source: "SqlSourceProfile | None" = None,
 ) -> PgSqlPrecheck:
+    profile = source or POSTGRESQL_SOURCE
     kind = _norm(target_kind)
     label = "SQL Server" if kind == MSSQL else "Oracle"
-    report = PgSqlPrecheck(ready=False, target_kind=kind, engine=f"postgresql_to_{kind}")
+    report = PgSqlPrecheck(
+        ready=False,
+        target_kind=kind,
+        engine=f"{profile.engine_prefix}_to_{kind}",
+        source_label=profile.label,
+        value_adapter=profile.value_adapter(kind) if profile.value_adapter else None,
+    )
     if kind not in {MSSQL, ORACLE}:
         return _stop(report, "target_type", f"{target_kind} is not a supported SQL target.")
     if scope not in SCOPES:
@@ -83,34 +124,39 @@ def assess_pg_sql(
     report.checks.append(Check("scope", "pass", f"Scope is {scope}."))
 
     try:
-        source_rows = source_query(SOURCE_IDENTITY_SQL)
+        source_rows = source_query(profile.identity_sql)
     except Exception as exc:
         return _stop(report, "source_identity", f"Source identity could not be read ({exc})")
     source_version = str((source_rows or [{}])[0].get("version") or "")
-    if "postgresql" not in source_version.lower():
-        return _stop(report, "source_type", "The source connection is not PostgreSQL. No schema or data was copied.")
+    if not profile.version_ok(source_version):
+        return _stop(report, "source_type", f"The source connection is not {profile.label}. No schema or data was copied.")
     report.source_version = source_version
     report.source_database = str((source_rows or [{}])[0].get("database_name") or "")
-    report.checks.append(Check("source_identity", "pass", f"PostgreSQL database {report.source_database}."))
+    if not report.source_database and profile.require_database:
+        return _stop(report, "source_identity", f"No {profile.label} database is selected on the source connection. Nothing was copied.")
+    report.checks.append(Check("source_identity", "pass", f"{profile.label} database {report.source_database}."))
 
     identity_error = _target_identity(kind, target_query, expected_database, report, label)
     if identity_error:
         return _stop(report, "target_identity", identity_error)
+    if profile.label != "PostgreSQL":
+        for check in report.checks:
+            check.summary = check.summary.replace("public tables", "tables")
 
     try:
-        available = [str(row.get("table_name")) for row in source_query(PUBLIC_TABLES_SQL)]
+        available = profile.list_tables(source_query)
     except Exception as exc:
         return _stop(report, "tables", f"Source tables could not be read ({exc})")
     chosen = selected_tables or available
     missing = [name for name in chosen if name not in available]
     if missing:
-        return _stop(report, "tables", "Selected tables are not public tables: " + ", ".join(missing))
+        return _stop(report, "tables", f"Selected tables are not {profile.tables_word}: " + ", ".join(missing))
     if not chosen:
-        return _stop(report, "tables", "The source has no public tables to migrate.")
+        return _stop(report, "tables", f"The source has no {profile.tables_word} to migrate.")
 
     specs: list[TableSpec] = []
     for name in chosen:
-        spec = load_table(kind, source_query, name)
+        spec = profile.load_table(kind, source_query, name)
         if spec.blocked:
             return _stop(report, "mapping", spec.blocked + " Nothing was copied.")
         specs.append(spec)

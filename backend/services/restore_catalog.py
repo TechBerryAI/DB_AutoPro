@@ -102,17 +102,25 @@ def describe_restore_command(request: RestoreRequest) -> str:
 
     if request.db_type == DatabaseType.POSTGRESQL:
         tool = "pg_restore" if backup_dir.lower().endswith((".dump", ".backup")) else "psql"
+        cluster = bool(getattr(request, "pg_restore_all_databases", False))
+        target = (
+            "all databases (pg_dumpall SQL via maintenance DB)"
+            if cluster
+            else db_name
+        )
+        if cluster:
+            tool = "psql"
         if _uses_server_restore(request):
             return (
-                f"{_ssh_preview_label(request)} → {tool} into {db_name} "
+                f"{_ssh_preview_label(request)} → {tool} into {target} "
                 f"from {backup_dir}"
             )
         if request.restore_source == RestoreSourceType.OTHER_SERVER:
             return (
                 f"Download from {_ssh_preview_label(request)} → local {tool} "
-                f"into {db_name}"
+                f"into {target}"
             )
-        return f"Local {tool} into {db_name} from {backup_dir}"
+        return f"Local {tool} into {target} from {backup_dir}"
 
     if request.db_type == DatabaseType.MYSQL:
         if _uses_server_restore(request):
@@ -126,6 +134,20 @@ def describe_restore_command(request: RestoreRequest) -> str:
                 f"into {db_name}"
             )
         return f"Local mysql into {db_name} from {backup_dir}"
+
+    if request.db_type == DatabaseType.MSSQL:
+        from backend.services.mssql_native import MssqlRestoreOptions, preview_restore
+
+        return preview_restore(
+            MssqlRestoreOptions(
+                path=request.backup_path or "",
+                database=(request.database or "").strip(),
+                replace=request.mssql_replace or request.drop_existing,
+                norecovery=request.mssql_norecovery,
+                stopat=(request.mssql_stopat or "").strip(),
+                verify=request.validate_backup,
+            )
+        )
 
     if request.db_type != DatabaseType.MONGODB:
         return f"Restore from {backup_dir} into {request.db_type.value}"

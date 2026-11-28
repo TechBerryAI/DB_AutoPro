@@ -67,22 +67,12 @@ def primary_button(
     text: str,
     command: Callable | None = None,
     width: int | None = None,
-    height: int = 36,
+    height: int = 23,
 ) -> ctk.CTkButton:
-    kwargs: dict = {
-        "text": text,
-        "command": command,
-        "height": height,
-        "corner_radius": theme.radius("md"),
-        "fg_color": theme.c("primary"),
-        "hover_color": theme.c("primary_hover"),
-        "text_color": theme.c("text_on_primary"),
-        "font": font(theme, 13, weight="bold"),
-        "border_width": 0,
-    }
-    if width is not None:
-        kwargs["width"] = width
-    return ctk.CTkButton(parent, **kwargs)
+    """Windows default action button (2px accent border)."""
+    from desktop.win_widgets import win_default_button
+
+    return win_default_button(parent, theme, text=text, command=command, width=width or 75)
 
 
 def secondary_button(
@@ -92,23 +82,12 @@ def secondary_button(
     text: str,
     command: Callable | None = None,
     width: int | None = None,
-    height: int = 36,
+    height: int = 23,
 ) -> ctk.CTkButton:
-    kwargs: dict = {
-        "text": text,
-        "command": command,
-        "height": height,
-        "corner_radius": theme.radius("md"),
-        "fg_color": theme.c("bg_elevated"),
-        "hover_color": theme.c("bg_card_hover"),
-        "border_width": 1,
-        "border_color": theme.c("border"),
-        "text_color": theme.c("text_primary"),
-        "font": font(theme, 13),
-    }
-    if width is not None:
-        kwargs["width"] = width
-    return ctk.CTkButton(parent, **kwargs)
+    """Windows standard button."""
+    from desktop.win_widgets import win_button
+
+    return win_button(parent, theme, text=text, command=command, width=width or 75, height=height)
 
 
 def ghost_button(
@@ -161,25 +140,20 @@ def text_input(
     theme: ThemeManager,
     *,
     placeholder: str = "",
-    height: int = 44,
+    height: int = 23,
     show: str | None = None,
     width: int = 420,
 ) -> ctk.CTkEntry:
-    kwargs: dict = {
-        "width": width,
-        "height": height,
-        "placeholder_text": placeholder,
-        "corner_radius": theme.radius("md"),
-        "fg_color": theme.c("bg_input"),
-        "border_color": theme.c("border"),
-        "border_width": 1,
-        "text_color": theme.c("text_primary"),
-        "placeholder_text_color": theme.c("text_muted"),
-        "font": font(theme, 13),
-    }
-    if show is not None:
-        kwargs["show"] = show
-    return ctk.CTkEntry(parent, **kwargs)
+    from desktop.win_widgets import win_entry
+
+    return win_entry(
+        parent,
+        theme,
+        placeholder=placeholder,
+        height=height,
+        show=show,
+        width=width,
+    )
 
 
 def status_chip(
@@ -226,24 +200,18 @@ def dropdown(
     variable: ctk.StringVar | None = None,
     command: Callable[[str], None] | None = None,
     width: int = 220,
-    height: int = 40,
+    height: int = 23,
 ) -> ctk.CTkOptionMenu:
-    return ctk.CTkOptionMenu(
+    from desktop.win_widgets import win_combo
+
+    return win_combo(
         parent,
+        theme,
         values=values,
         variable=variable,
         command=command,
         width=width,
         height=height,
-        corner_radius=theme.radius("md"),
-        fg_color=theme.c("bg_input"),
-        button_color=theme.c("bg_elevated"),
-        button_hover_color=theme.c("bg_card_hover"),
-        dropdown_fg_color=theme.c("bg_card"),
-        dropdown_hover_color=theme.c("bg_card_hover"),
-        dropdown_text_color=theme.c("text_primary"),
-        text_color=theme.c("text_primary"),
-        font=font(theme, 13),
     )
 
 
@@ -284,25 +252,10 @@ def card(
     *,
     title: str = "",
 ) -> tuple[ctk.CTkFrame, ctk.CTkFrame]:
-    """Flat surface card. Returns (shell, body)."""
-    shell = ctk.CTkFrame(
-        parent,
-        corner_radius=theme.radius("lg"),
-        fg_color=theme.c("surface"),
-        border_width=1,
-        border_color=theme.c("border"),
-    )
-    body = ctk.CTkFrame(shell, fg_color="transparent")
-    body.pack(fill="both", expand=True, padx=theme.spacing("lg"), pady=theme.spacing("lg"))
-    if title:
-        ctk.CTkLabel(
-            body,
-            text=title,
-            font=role_font(theme, "card_title"),
-            text_color=theme.c("text_primary"),
-            anchor="w",
-        ).pack(anchor="w", pady=(0, theme.spacing("sm")))
-    return shell, body
+    """Windows GroupBox-style surface. Returns (shell, body)."""
+    from desktop.win_widgets import win_group_box
+
+    return win_group_box(parent, theme, title=title or " ")
 
 
 def data_table(

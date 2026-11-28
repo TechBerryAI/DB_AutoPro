@@ -28,3 +28,6 @@ deployment/build/
 # Editors
 .idea/
 .vscode/
+
+# UI mockup screenshots (app icons live under desktop/assets/)
+assets/

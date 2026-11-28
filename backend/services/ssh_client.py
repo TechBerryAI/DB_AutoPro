@@ -6,8 +6,21 @@ import shlex
 import shutil
 import socket
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+
+
+def remote_posix_path(remote_path: str) -> PurePosixPath:
+    """Build a POSIX path for a Linux server location.
+
+    Using ``pathlib.Path`` on Windows turns ``/mnt/backup/x.sql`` into
+    ``\\mnt\\backup\\x.sql``, which breaks UI messages, restore lookups, and
+    follow-up SSH commands. Always keep remote paths as PurePosixPath.
+    """
+    normalized = (remote_path or "").strip().replace("\\", "/")
+    if not normalized:
+        raise ValueError("remote path is required")
+    return PurePosixPath(normalized)
 
 
 def format_ssh_connect_error(
@@ -28,6 +41,20 @@ def format_ssh_connect_error(
             f"SSH connection timed out to {host}:{port}.",
             "The server may be offline, on a different network, or blocking port 22.",
             "Verify the IP address, ping the host, and confirm SSH (sshd) is running.",
+        ]
+    elif (
+        "error reading ssh protocol banner" in lower
+        or "protocol banner" in lower
+        or "10054" in lower
+        or "forcibly closed" in lower
+        or "connection reset" in lower
+    ):
+        lines = [
+            f"The server is not connecting over SSH ({username}@{host}:{port}).",
+            "The remote host closed the SSH handshake before login completed.",
+            "Typical causes: the machine is offline, sshd is stopped, port 22 is blocked,",
+            "or something else is answering on that port.",
+            "Check that the server is powered on, reachable on the LAN, and SSH is running.",
         ]
     elif "authentication" in lower:
         lines = [
@@ -210,19 +237,100 @@ def ssh_options_from_connection(conn: Any) -> dict[str, Any]:
     }
 
 
-def ensure_remote_backup_dir(ssh: dict[str, Any], preferred: str | None = None) -> str:
+# System paths that look writable as root but are unsafe / unusable for postgres dumps.
+_REMOTE_BACKUP_DENIED_PATHS = frozenset(
+    {
+        "",
+        "/",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/lib",
+        "/lib64",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var",
+        "/var/lib",
+        "/var/log",
+        "/var/run",
+    }
+)
+
+
+def is_unsafe_remote_backup_path(path: str | None) -> bool:
+    """True for OS system directories that must not be used as backup targets."""
+    normalized = (path or "").strip().rstrip("/") or "/"
+    if normalized in _REMOTE_BACKUP_DENIED_PATHS:
+        return True
+    # Also block bare /var/lib/* parents that are not dedicated backup folders.
+    if normalized in {"/var/lib/pgsql", "/var/lib/postgresql"}:
+        return False
+    return False
+
+
+def ensure_remote_backup_dir(
+    ssh: dict[str, Any],
+    preferred: str | None = None,
+    *,
+    allow_fallback: bool = True,
+) -> str:
     """Create a writable folder on the Linux host for remote backups.
 
-    Tries the preferred path first (UI / saved remote_backup_dir /mnt/backup),
-    then falls back to ~/db_autopro_backups so backups still succeed when
-    /mnt/backup is missing or not writable.
+    When ``preferred`` is set and ``allow_fallback`` is False (user-selected
+    Server path), only that folder is used — never silently switched to
+    ``/mnt/backup``. Soft fallbacks apply only when no explicit path was chosen.
     """
     import shlex
 
-    preferred_path = (
-        (preferred or ssh.get("remote_backup_dir") or "/mnt/backup").strip().rstrip("/")
-        or "/mnt/backup"
-    )
+    preferred_path = (preferred or ssh.get("remote_backup_dir") or "").strip().rstrip("/")
+    if preferred_path and is_unsafe_remote_backup_path(preferred_path):
+        if not allow_fallback:
+            raise RuntimeError(
+                f"'{preferred_path}' is a system directory and cannot be used for backups. "
+                "Choose another folder in Server path (for example /mnt/backup or a folder "
+                "under your home directory)."
+            )
+        preferred_path = ""
+
+    def _try_path(path: str) -> tuple[bool, str]:
+        cmd = (
+            f"mkdir -p {shlex.quote(path)} && "
+            f"test -w {shlex.quote(path)} && "
+            f"printf ok"
+        )
+        try:
+            code, out, err = run_ssh_command(
+                command=cmd,
+                timeout=60,
+                **_ssh_kwargs(ssh),
+            )
+        except Exception as exc:
+            return False, str(exc)
+        if code == 0 and "ok" in (out or ""):
+            return True, ""
+        return False, (err or out or f"exit {code}").strip()
+
+    if preferred_path:
+        ok, detail = _try_path(preferred_path)
+        if ok:
+            return preferred_path
+        if not allow_fallback:
+            raise RuntimeError(
+                f"Could not create or write to your selected folder '{preferred_path}' "
+                f"on the Linux server ({detail or 'permission denied'}). "
+                "Fix permissions for that folder, or choose a different Server path."
+            )
+
+    if not allow_fallback:
+        raise RuntimeError(
+            "Choose a Server path folder where the backup should be written."
+        )
+
     home = ""
     try:
         code, home_out, _err = run_ssh_command(
@@ -236,40 +344,126 @@ def ensure_remote_backup_dir(ssh: dict[str, Any], preferred: str | None = None) 
         home = ""
     if not home:
         user = str(ssh.get("username") or "user").strip() or "user"
-        home = f"/home/{user}"
+        home = f"/home/{user}" if user != "root" else "/root"
     fallback = f"{home.rstrip('/')}/db_autopro_backups"
+    postgres_fallbacks = (
+        "/mnt/backup",
+        "/var/lib/pgsql/db_autopro_backups",
+        "/var/lib/postgresql/db_autopro_backups",
+        "/tmp/db_autopro_backups",
+    )
 
     candidates: list[str] = []
-    for path in (preferred_path, fallback):
-        if path and path not in candidates:
-            candidates.append(path)
+    for path in (preferred_path, fallback, *postgres_fallbacks):
+        if not path or path in candidates:
+            continue
+        if is_unsafe_remote_backup_path(path):
+            continue
+        candidates.append(path)
 
     errors: list[str] = []
     for path in candidates:
-        cmd = (
-            f"mkdir -p {shlex.quote(path)} && "
-            f"test -w {shlex.quote(path)} && "
-            f"printf ok"
-        )
-        try:
-            code, out, err = run_ssh_command(
-                command=cmd,
-                timeout=60,
-                **_ssh_kwargs(ssh),
-            )
-        except Exception as exc:
-            errors.append(f"{path}: {exc}")
-            continue
-        if code == 0 and "ok" in (out or ""):
+        ok, detail = _try_path(path)
+        if ok:
             return path
-        detail = (err or out or f"exit {code}").strip()
         errors.append(f"{path}: {detail}")
 
     raise RuntimeError(
         "Could not create a writable backup folder on the Linux server. Tried:\n  - "
         + "\n  - ".join(errors)
         + "\n\nChoose a folder you can write to in Server path "
-        "(for example your home directory)."
+        "(for example /mnt/backup or your home directory), not /var/lib."
+    )
+
+
+def ensure_remote_dir_writable_by_postgres(
+    ssh: dict[str, Any],
+    path: str,
+    *,
+    allow_fallback: bool = True,
+) -> str:
+    """Ensure ``path`` is writable by the postgres OS user (peer-auth pg_dump).
+
+    Root can write to many system folders that postgres cannot. When peer auth
+    runs pg_dump as OS user postgres, the output directory must be writable by
+    that user. With ``allow_fallback=False`` (user-selected Server path), only
+    that folder is used — never silently moved to /tmp or another default.
+    """
+    import shlex
+
+    requested = (path or "").strip().rstrip("/")
+    target = requested
+    if not target or is_unsafe_remote_backup_path(target):
+        if not allow_fallback:
+            raise RuntimeError(
+                f"Backup folder '{path or '(empty)'}' cannot be used. "
+                "Choose a dedicated folder in Server path."
+            )
+        target = "/tmp/db_autopro_backups"
+
+    kwargs = _ssh_kwargs(ssh)
+    ssh_user = str(kwargs.get("username") or "").strip()
+
+    def _probe(dir_path: str) -> bool:
+        quoted = shlex.quote(dir_path)
+        marker = f"{dir_path.rstrip('/')}/.db_autopro_write_test"
+        quoted_marker = shlex.quote(marker)
+        inner = (
+            f"mkdir -p {quoted} && "
+            f"touch {quoted_marker} && rm -f {quoted_marker} && printf ok"
+        )
+        if ssh_user == "postgres":
+            cmd = inner
+        elif ssh_user == "root":
+            cmd = (
+                f"mkdir -p {quoted}; "
+                f"chown postgres:postgres {quoted} 2>/dev/null || "
+                f"chmod 1777 {quoted} 2>/dev/null || true; "
+                f"if command -v runuser >/dev/null 2>&1; then "
+                f"runuser -u postgres -- bash -lc {shlex.quote(inner)}; "
+                f"else su -s /bin/bash postgres -c {shlex.quote(inner)}; fi"
+            )
+        else:
+            cmd = (
+                f"mkdir -p {quoted}; "
+                f"chmod 1777 {quoted} 2>/dev/null || true; "
+                f"sudo -n -u postgres -- bash -lc {shlex.quote(inner)}"
+            )
+        try:
+            code, out, _err = run_ssh_command(command=cmd, timeout=60, **kwargs)
+        except Exception:
+            return False
+        return code == 0 and "ok" in (out or "")
+
+    if _probe(target):
+        return target
+
+    # Keep under the selected folder when possible (subdir), before any global fallback.
+    local_subdir = f"{target}/db_autopro_backups"
+    if not is_unsafe_remote_backup_path(local_subdir) and _probe(local_subdir):
+        return local_subdir
+
+    if not allow_fallback:
+        raise RuntimeError(
+            f"Your selected folder '{requested or target}' is not writable by the "
+            "postgres OS user. Fix ownership/permissions on that folder, or choose "
+            "another Server path."
+        )
+
+    for fallback in (
+        "/var/lib/pgsql/db_autopro_backups",
+        "/var/lib/postgresql/db_autopro_backups",
+        "/tmp/db_autopro_backups",
+    ):
+        if is_unsafe_remote_backup_path(fallback):
+            continue
+        if _probe(fallback):
+            return fallback
+
+    raise RuntimeError(
+        f"Backup folder '{path}' is not writable by the postgres OS user. "
+        "Choose a dedicated backup directory (for example /mnt/backup or "
+        "~/db_autopro_backups), not a system path like /var/lib."
     )
 
 
@@ -1091,6 +1285,32 @@ def wrap_command_as_postgres_os_user(ssh_username: str, command: str) -> str:
     return f"sudo -n -u postgres -- bash -lc {shlex.quote(command)}"
 
 
+def _sanitize_pg_dump_extra_args_for_plain(extra_args: list[str] | None) -> list[str]:
+    """Drop format/compress flags that would turn a .sql file into a binary archive."""
+    if not extra_args:
+        return []
+    cleaned: list[str] = []
+    skip_next = False
+    for arg in extra_args:
+        if skip_next:
+            skip_next = False
+            continue
+        text = str(arg or "")
+        lower = text.lower()
+        # Strip archive formats only (-Fc / --format=custom). Never strip plain -f <file>.
+        if lower in {"-fc", "-ft", "-fd", "--format=custom", "--format=c", "--format=tar", "--format=directory"}:
+            continue
+        if lower.startswith("--format=") and "plain" not in lower:
+            continue
+        if lower == "--format":
+            skip_next = True
+            continue
+        if lower.startswith("--compress") or lower in {"-z", "-Z"}:
+            continue
+        cleaned.append(text)
+    return cleaned
+
+
 def build_pg_dump_remote_command(
     *,
     pg_dump_path: str,
@@ -1117,16 +1337,32 @@ def build_pg_dump_remote_command(
     Use output_path='-' to write the archive to stdout (streamed over SSH).
     When pipe_gzip=True with stdout streaming, compress on the wire with gzip so
     Plain SQL transfers faster; the client decompresses to a .sql file locally.
+
+    Any ``.sql`` output path is forced to ``--format=plain`` so ``cat`` shows
+    readable CREATE/COPY text (never a PGDMP custom archive).
     """
-    if format_args is not None:
+    out = (output_path or "").strip()
+    to_stdout = out == "-"
+    force_plain = (not dumpall) and (to_stdout or out.lower().endswith(".sql"))
+
+    if force_plain:
+        resolved_format = "--format=plain"
+        safe_extra = _sanitize_pg_dump_extra_args_for_plain(extra_args)
+    elif format_args is not None:
         resolved_format = " ".join(shlex.quote(arg) for arg in format_args)
+        safe_extra = list(extra_args or [])
+    elif custom_format is True:
+        resolved_format = f"--format=custom --compress={compress_level}"
+        safe_extra = list(extra_args or [])
     elif custom_format is False:
         resolved_format = "--format=plain"
+        safe_extra = _sanitize_pg_dump_extra_args_for_plain(extra_args)
     else:
-        resolved_format = f"--format=custom --compress={compress_level}"
-    extra = " ".join(shlex.quote(arg) for arg in (extra_args or []))
+        # Default to plain SQL text so remote .sql files are readable.
+        resolved_format = "--format=plain"
+        safe_extra = _sanitize_pg_dump_extra_args_for_plain(extra_args)
+    extra = " ".join(shlex.quote(arg) for arg in safe_extra)
     extra = f"{extra} " if extra else ""
-    to_stdout = (output_path or "").strip() == "-"
 
     def _maybe_gzip(dump_cmd: str) -> str:
         if to_stdout and pipe_gzip:
@@ -1140,9 +1376,12 @@ def build_pg_dump_remote_command(
         else:
             if not database:
                 raise ValueError("database is required for pg_dump")
+            # Match preview order: -d, format/data flags, then -f path.
+            fmt = f"{extra}{resolved_format}".strip()
             dump_cmd = (
-                f"{shlex.quote(pg_dump_path)} -d {shlex.quote(database)} "
-                f"-f {shlex.quote(output_path)} {extra}{resolved_format}"
+                f"{shlex.quote(pg_dump_path)} -d {shlex.quote(database)}"
+                f"{(' ' + fmt) if fmt else ''} "
+                f"-f {shlex.quote(output_path)}"
             )
         dump_cmd = _maybe_gzip(dump_cmd)
         user = (ssh_username or "").strip()
@@ -1174,9 +1413,11 @@ def build_pg_dump_remote_command(
     else:
         if not database:
             raise ValueError("database is required for pg_dump")
+        fmt = f"{extra}{resolved_format}".strip()
         dump_cmd = (
-            f"{base}-d {shlex.quote(database)} -f {shlex.quote(output_path)} "
-            f"{extra}{resolved_format}"
+            f"{base}-d {shlex.quote(database)}"
+            f"{(' ' + fmt) if fmt else ''} "
+            f"-f {shlex.quote(output_path)}"
         )
     dump_cmd = _maybe_gzip(dump_cmd)
     if to_stdout and pipe_gzip:
@@ -1190,6 +1431,36 @@ def remove_remote_path(ssh: dict[str, Any], remote_path: str) -> None:
     exit_code, _stdout, stderr = run_ssh_command(command=cmd, timeout=120, **_ssh_kwargs(ssh))
     if exit_code != 0:
         raise RuntimeError(f"Could not remove remote path {remote_path}: {stderr.strip()}")
+
+
+def move_remote_path(ssh: dict[str, Any], source: str, destination: str) -> str:
+    """Move a remote file/dir into ``destination`` (creates parent folders).
+
+    Used when pg_dump must stage under a postgres-writable folder (e.g. /tmp)
+    and the finished backup should still land in the Server path the user chose.
+    """
+    src = (source or "").strip()
+    dst = (destination or "").strip()
+    if not src or not dst:
+        raise RuntimeError("source and destination are required to move a remote backup")
+    if src.rstrip("/") == dst.rstrip("/"):
+        return dst
+    parent = str(PurePosixPath(dst).parent)
+    cmd = (
+        f"mkdir -p {shlex.quote(parent)} && "
+        f"mv -f {shlex.quote(src)} {shlex.quote(dst)} && "
+        f"(chmod a+rX {shlex.quote(dst)} 2>/dev/null || true) && "
+        f"printf ok"
+    )
+    exit_code, stdout, stderr = run_ssh_command(
+        command=cmd, timeout=600, **_ssh_kwargs(ssh)
+    )
+    if exit_code != 0 or "ok" not in (stdout or ""):
+        detail = (stderr or stdout or f"exit {exit_code}").strip()
+        raise RuntimeError(
+            f"Could not move backup into '{dst}': {detail}"
+        )
+    return dst
 
 
 def ssh_options_from_external(

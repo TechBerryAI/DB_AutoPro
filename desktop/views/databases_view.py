@@ -22,8 +22,15 @@ from desktop.explorer.provider import (
     StorageSummary,
     TableDetails,
 )
-from desktop.explorer.widgets import kv_grid, section_card, simple_table, tree_row
-from desktop.theme import ThemeManager
+from desktop.explorer.widgets import (
+    CHEVRON_COLLAPSED,
+    CHEVRON_EXPANDED,
+    kv_grid,
+    section_card,
+    simple_table,
+    tree_row,
+)
+from desktop.theme import ThemeManager, themed_scrollable_frame
 from desktop.views.base_view import BaseView
 
 _SCHEMA_OBJECT_TYPES: list[tuple[str, str, str]] = [
@@ -60,6 +67,8 @@ class DatabasesView(BaseView):
         self._expanded_db: str | None = None
         self._detail_hosts: dict[str, ctk.CTkFrame] = {}
         self._chevron_labels: dict[str, ctk.CTkLabel] = {}
+        self._cards: dict[str, ctk.CTkFrame] = {}
+        self._db_host: ctk.CTkFrame | None = None
         self._summaries: dict[str, DatabaseSummary] = {}
         self._schema_cache: dict[str, list[SchemaNode]] = {}
         self._expanded_schemas: set[str] = set()
@@ -77,20 +86,21 @@ class DatabasesView(BaseView):
         self.grid_rowconfigure(1, weight=1)
 
         # Fixed page chrome — stays put while inventory scrolls.
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 0))
-        from desktop.ops_widgets import page_header
+        self.configure(fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+        header = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        header.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
+        from desktop.win_widgets import win_page_header
 
-        page_header(
+        win_page_header(
             header,
             self.theme,
             "Databases",
             subtitle="Database Explorer — metadata, schemas, and object structure",
-        )
+        ).pack(anchor="w")
         from desktop.theme import themed_scrollable_frame
 
         self._scroll = themed_scrollable_frame(self, self.theme)
-        self._scroll.grid(row=1, column=0, sticky="nsew", padx=24, pady=(0, 8))
+        self._scroll.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(0, 4))
         self._scroll.grid_columnconfigure(0, weight=1)
 
         self._list_frame = ctk.CTkFrame(self._scroll, fg_color="transparent")
@@ -127,6 +137,8 @@ class DatabasesView(BaseView):
             child.destroy()
         self._detail_hosts.clear()
         self._chevron_labels.clear()
+        self._cards.clear()
+        self._db_host = None
         self._summaries.clear()
         self._schema_cache.clear()
         self._expanded_schemas.clear()
@@ -143,8 +155,8 @@ class DatabasesView(BaseView):
             ctk.CTkLabel(
                 self._list_frame,
                 text="Connect to a server first (Servers → Connect).",
-                font=ctk.CTkFont(size=13),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(9),
+                text_color=self.theme.c("text_secondary"),
                 anchor="w",
             ).pack(anchor="w", pady=8)
             return
@@ -153,8 +165,8 @@ class DatabasesView(BaseView):
         loading = ctk.CTkLabel(
             self._list_frame,
             text="Loading databases…",
-            font=ctk.CTkFont(size=12),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_secondary"),
         )
         loading.pack(anchor="w", pady=8)
 
@@ -175,7 +187,7 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             self._list_frame,
             text=f"Could not load databases: {message}",
-            font=ctk.CTkFont(size=12),
+            font=self.theme.font(9),
             text_color=self.theme.c("error"),
             anchor="w",
             wraplength=720,
@@ -194,8 +206,8 @@ class DatabasesView(BaseView):
             ctk.CTkLabel(
                 self._list_frame,
                 text="No databases found on this server.",
-                font=ctk.CTkFont(size=12),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(9),
+                text_color=self.theme.c("text_secondary"),
             ).pack(anchor="w", pady=8)
             return
 
@@ -207,10 +219,17 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             self._list_frame,
             text=inventory_hint,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=self.theme.font(9),
             text_color=self.theme.c("text_secondary"),
             anchor="w",
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(0, 8), padx=4)
+
+        from desktop.win_widgets import win_group_box
+
+        shell, body = win_group_box(self._list_frame, self.theme, title="Databases")
+        shell.pack(fill="x", padx=(0, 12))
+        self._db_host = body
+        self._build_list_header(body)
 
         for db in databases:
             self._summaries[db.name] = db
@@ -223,91 +242,139 @@ class DatabasesView(BaseView):
             self._toggle_database(previous)
 
     def _add_database_card(self, db: DatabaseSummary) -> None:
-        assert self._list_frame is not None
-        block = ctk.CTkFrame(self._list_frame, fg_color="transparent")
-        block.pack(fill="x", pady=4)
+        host = getattr(self, "_db_host", None) or self._list_frame
+        assert host is not None
+        block = ctk.CTkFrame(host, fg_color="transparent", corner_radius=0)
+        block.pack(fill="x")
+
+        theme = self.theme
+        normal_bg = theme.c("surface")
+        online = db.status in {"online", "read_write", "open"}
 
         card = ctk.CTkFrame(
             block,
-            fg_color=self.theme.c("bg_card"),
-            corner_radius=10,
-            border_width=1,
-            border_color=self.theme.c("border_subtle"),
+            fg_color=normal_bg,
+            corner_radius=0,
             cursor="hand2",
-            height=48,
+            height=26,
         )
         card.pack(fill="x")
         card.pack_propagate(False)
+        self._cards[db.name] = card
 
-        top = ctk.CTkFrame(card, fg_color="transparent")
-        top.pack(fill="both", expand=True, padx=14, pady=0)
+        self._configure_list_columns(card)
 
         chevron = ctk.CTkLabel(
-            top,
-            text="▶",
+            card,
+            text=CHEVRON_COLLAPSED,
             width=18,
-            height=48,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=self.theme.c("text_secondary"),
+            height=24,
+            font=theme.font(14),
+            text_color=theme.c("text_secondary"),
+            fg_color="transparent",
             anchor="center",
         )
-        chevron.pack(side="left")
+        chevron.grid(row=0, column=0, sticky="nsw", padx=(6, 0))
         self._chevron_labels[db.name] = chevron
 
         name_lbl = ctk.CTkLabel(
-            top,
+            card,
             text=db.name,
-            height=48,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            text_color=self.theme.c("text_primary"),
+            height=24,
+            font=theme.font(9),
+            text_color=theme.c("text_primary"),
+            fg_color="transparent",
             anchor="w",
         )
-        name_lbl.pack(side="left", padx=(8, 10))
+        name_lbl.grid(row=0, column=1, sticky="nsew", padx=(4, 8))
 
-        status_color = (
-            self.theme.c("success")
-            if db.status in {"online", "read_write", "open"}
-            else self.theme.c("warning")
-        )
-        status_text = db.status.replace("_", " ").upper()
         status = ctk.CTkLabel(
-            top,
-            text=status_text,
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
-            text_color=status_color,
-            fg_color=self.theme.c("success_muted")
-            if db.status in {"online", "read_write", "open"}
-            else self.theme.c("warning_muted"),
-            corner_radius=6,
-            height=22,
-            padx=8,
+            card,
+            text=db.status.replace("_", " ").title(),
+            height=24,
+            font=theme.font(9),
+            text_color=theme.c("success") if online else theme.c("warning"),
+            fg_color="transparent",
+            anchor="w",
         )
-        status.pack(side="left", pady=13)
+        status.grid(row=0, column=2, sticky="nsew", padx=(0, 8))
 
         size_lbl = ctk.CTkLabel(
-            top,
+            card,
             text=db.size or "—",
-            height=48,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-            text_color=self.theme.c("text_secondary"),
+            height=24,
+            font=theme.font(9),
+            text_color=theme.c("text_secondary"),
+            fg_color="transparent",
             anchor="e",
         )
-        size_lbl.pack(side="right")
+        size_lbl.grid(row=0, column=3, sticky="nsew", padx=(0, 10))
+
+        ctk.CTkFrame(block, fg_color=theme.c("border_subtle"), height=1, corner_radius=0).pack(fill="x")
 
         detail = ctk.CTkFrame(
             block,
-            fg_color=self.theme.c("bg_elevated"),
-            corner_radius=10,
+            fg_color=theme.c("bg_dialog"),
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border_subtle"),
+            border_color=theme.c("border_group"),
         )
         self._detail_hosts[db.name] = detail
 
         def on_click(_event=None, name=db.name) -> None:
             self._toggle_database(name)
 
-        for widget in (card, top, chevron, name_lbl, status, size_lbl):
+        def on_enter(_event=None, name=db.name) -> None:
+            if self._expanded_db != name:
+                card.configure(fg_color=theme.c("bg_card_hover"))
+
+        def on_leave(_event=None, name=db.name) -> None:
+            card.configure(
+                fg_color=theme.c("bg_selection") if self._expanded_db == name else normal_bg
+            )
+
+        for widget in (card, chevron, name_lbl, status, size_lbl):
             widget.bind("<Button-1>", on_click)
+            widget.bind("<Enter>", on_enter)
+            widget.bind("<Leave>", on_leave)
+
+    def _configure_list_columns(self, row: ctk.CTkFrame) -> None:
+        row.grid_columnconfigure(0, weight=0, minsize=24)
+        row.grid_columnconfigure(1, weight=1)
+        row.grid_columnconfigure(2, weight=0, minsize=110)
+        row.grid_columnconfigure(3, weight=0, minsize=100)
+
+    def _build_list_header(self, host: ctk.CTkFrame) -> None:
+        """ListView column header: Name / Status / Size."""
+        theme = self.theme
+        head = ctk.CTkFrame(host, fg_color=theme.c("bg_elevated"), corner_radius=0, height=24)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        self._configure_list_columns(head)
+        for col, (text, anchor, padx) in enumerate(
+            (("", "w", (6, 0)), ("Name", "w", (4, 8)), ("Status", "w", (0, 8)), ("Size", "e", (0, 10)))
+        ):
+            ctk.CTkLabel(
+                head,
+                text=text,
+                height=22,
+                font=theme.font(9),
+                text_color=theme.c("text_primary"),
+                fg_color="transparent",
+                anchor=anchor,
+            ).grid(row=0, column=col, sticky="nsew", padx=padx)
+        ctk.CTkFrame(host, fg_color=theme.c("border_group"), height=1, corner_radius=0).pack(fill="x")
+
+    def _sync_card_selection(self) -> None:
+        for name, card in self._cards.items():
+            try:
+                card.configure(
+                    fg_color=self.theme.c("bg_selection")
+                    if self._expanded_db == name
+                    else self.theme.c("surface")
+                )
+            except Exception:
+                pass
 
     def _toggle_database(self, name: str) -> None:
         detail = self._detail_hosts.get(name)
@@ -320,21 +387,23 @@ class DatabasesView(BaseView):
                 prev.pack_forget()
             prev_chev = self._chevron_labels.get(self._expanded_db)
             if prev_chev is not None:
-                prev_chev.configure(text="▶")
+                prev_chev.configure(text=CHEVRON_COLLAPSED)
 
         if self._expanded_db == name:
             detail.pack_forget()
             self._expanded_db = None
             chev = self._chevron_labels.get(name)
             if chev is not None:
-                chev.configure(text="▶")
+                chev.configure(text=CHEVRON_COLLAPSED)
+            self._sync_card_selection()
             return
 
         self._expanded_db = name
         chev = self._chevron_labels.get(name)
         if chev is not None:
-            chev.configure(text="▼")
-        detail.pack(fill="x", expand=False, padx=(16, 0), pady=(4, 2))
+            chev.configure(text=CHEVRON_EXPANDED)
+        self._sync_card_selection()
+        detail.pack(fill="x", expand=False, padx=(20, 8), pady=(4, 6))
         if self.connection and self.connection.db_type == DatabaseType.ORACLE:
             self._build_oracle_container_shell(name, detail)
         else:
@@ -346,7 +415,7 @@ class DatabasesView(BaseView):
             return self.theme.c("success"), self.theme.c("bg_elevated")
         if "LOCKED" in key or "EXPIRED" in key:
             return self.theme.c("warning"), self.theme.c("bg_elevated")
-        return self.theme.c("text_muted"), self.theme.c("bg_elevated")
+        return self.theme.c("text_secondary"), self.theme.c("bg_elevated")
 
     def _build_oracle_container_shell(self, database: str, host: ctk.CTkFrame) -> None:
         for child in host.winfo_children():
@@ -357,23 +426,23 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             header,
             text=f"Container · {database}",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=self.theme.font(10, weight="bold"),
             text_color=self.theme.c("text_primary"),
             anchor="w",
         ).pack(anchor="w")
         ctk.CTkLabel(
             header,
             text="Users / schemas in this container (status from DBA_USERS / inventory).",
-            font=ctk.CTkFont(size=11),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(8),
+            text_color=self.theme.c("text_secondary"),
             anchor="w",
         ).pack(anchor="w", pady=(1, 0))
 
         loading = ctk.CTkLabel(
             host,
             text="Loading users…",
-            font=ctk.CTkFont(size=12),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_secondary"),
             anchor="w",
         )
         loading.pack(anchor="w", padx=12, pady=6)
@@ -404,7 +473,7 @@ class DatabasesView(BaseView):
         meta = ctk.CTkFrame(
             host,
             fg_color=self.theme.c("bg_card"),
-            corner_radius=8,
+            corner_radius=0,
             border_width=1,
             border_color=self.theme.c("border_subtle"),
         )
@@ -412,7 +481,7 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             meta,
             text="General Information",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("text_primary"),
             anchor="w",
         ).pack(anchor="w", padx=12, pady=(8, 2))
@@ -426,14 +495,14 @@ class DatabasesView(BaseView):
                 text=f"{key}:",
                 width=130,
                 anchor="w",
-                font=ctk.CTkFont(size=11),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(8),
+                text_color=self.theme.c("text_secondary"),
             ).pack(side="left")
             ctk.CTkLabel(
                 row,
                 text=str(value),
                 anchor="w",
-                font=ctk.CTkFont(size=11),
+                font=self.theme.font(8),
                 text_color=self.theme.c("text_primary"),
             ).pack(side="left", fill="x", expand=True)
         note = info.get("Note")
@@ -441,8 +510,8 @@ class DatabasesView(BaseView):
             ctk.CTkLabel(
                 meta,
                 text=note,
-                font=ctk.CTkFont(size=11),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(8),
+                text_color=self.theme.c("text_secondary"),
                 anchor="w",
                 justify="left",
                 wraplength=620,
@@ -464,8 +533,8 @@ class DatabasesView(BaseView):
                     if database.upper() != "ORCLPDB1"
                     else "No users found in this container."
                 ),
-                font=ctk.CTkFont(size=12),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(9),
+                text_color=self.theme.c("text_secondary"),
                 justify="left",
                 anchor="w",
                 wraplength=640,
@@ -475,7 +544,7 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             list_host,
             text=f"USERS ({len(users)})",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=self.theme.font(8, weight="bold"),
             text_color=self.theme.c("primary"),
             anchor="w",
         ).pack(anchor="w", padx=8, pady=(2, 4))
@@ -484,7 +553,7 @@ class DatabasesView(BaseView):
             card = ctk.CTkFrame(
                 list_host,
                 fg_color=self.theme.c("bg_card"),
-                corner_radius=8,
+                corner_radius=0,
                 border_width=1,
                 border_color=self.theme.c("border_subtle"),
             )
@@ -494,7 +563,7 @@ class DatabasesView(BaseView):
             ctk.CTkLabel(
                 row,
                 text=user.name,
-                font=ctk.CTkFont(size=13, weight="bold"),
+                font=self.theme.font(10, weight="bold"),
                 text_color=self.theme.c("text_primary"),
                 anchor="w",
             ).pack(side="left")
@@ -503,10 +572,10 @@ class DatabasesView(BaseView):
             ctk.CTkLabel(
                 row,
                 text=status.upper(),
-                font=ctk.CTkFont(size=10, weight="bold"),
+                font=self.theme.font(8, weight="bold"),
                 text_color=color,
                 fg_color=bg,
-                corner_radius=8,
+                corner_radius=0,
                 height=20,
             ).pack(side="right")
 
@@ -538,14 +607,14 @@ class DatabasesView(BaseView):
                     f"{self.connection.db_type.value.upper() if self.connection else 'this engine'} yet.\n"
                     "Database inventory is listed above; use Backup / SQL tools for deeper work."
                 ),
-                font=ctk.CTkFont(size=12),
-                text_color=self.theme.c("text_muted"),
+                font=self.theme.font(9),
+                text_color=self.theme.c("text_secondary"),
                 justify="left",
                 anchor="w",
             ).pack(anchor="w", padx=16, pady=16)
             # Still show general info from stub
             self._selected_node = ("general",)
-            body = ctk.CTkScrollableFrame(host, fg_color="transparent", height=220)
+            body = themed_scrollable_frame(host, self.theme, height=220)
             body.pack(fill="both", expand=True, padx=8, pady=8)
             self._detail_host = body
             self._load_section(database, ("general",))
@@ -560,9 +629,9 @@ class DatabasesView(BaseView):
         left = ctk.CTkFrame(
             shell,
             fg_color=self.theme.c("bg_card"),
-            corner_radius=8,
+            corner_radius=0,
             border_width=1,
-            border_color=self.theme.c("border_subtle"),
+            border_color=self.theme.c("border_group"),
             width=280,
         )
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
@@ -570,23 +639,23 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             left,
             text=f"Explorer · {database}",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=self.theme.font(9, weight="bold"),
             text_color=self.theme.c("text_primary"),
             anchor="w",
         ).pack(anchor="w", padx=12, pady=(10, 4))
 
-        self._tree_host = ctk.CTkScrollableFrame(left, fg_color="transparent", height=420)
+        self._tree_host = themed_scrollable_frame(left, self.theme, height=420)
         self._tree_host.pack(fill="both", expand=True, padx=4, pady=(0, 8))
 
         right = ctk.CTkFrame(
             shell,
             fg_color=self.theme.c("bg_card"),
-            corner_radius=8,
+            corner_radius=0,
             border_width=1,
             border_color=self.theme.c("border_subtle"),
         )
         right.grid(row=0, column=1, sticky="nsew")
-        self._detail_host = ctk.CTkScrollableFrame(right, fg_color="transparent", height=420)
+        self._detail_host = themed_scrollable_frame(right, self.theme, height=420)
         self._detail_host.pack(fill="both", expand=True, padx=4, pady=4)
 
         self._selected_node = ("general",)
@@ -875,7 +944,7 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             host,
             text=message,
-            font=ctk.CTkFont(size=12),
+            font=self.theme.font(9),
             text_color=self.theme.c("error"),
             wraplength=520,
             justify="left",
@@ -890,8 +959,8 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             host,
             text="Loading…",
-            font=ctk.CTkFont(size=12),
-            text_color=self.theme.c("text_muted"),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_secondary"),
         ).pack(anchor="w", padx=12, pady=12)
 
     def _load_section(self, database: str, node: tuple[str, ...]) -> None:
@@ -1151,7 +1220,7 @@ class DatabasesView(BaseView):
         ctk.CTkLabel(
             host,
             text="Select an item in the explorer tree.",
-            text_color=self.theme.c("text_muted"),
+            text_color=self.theme.c("text_secondary"),
         ).pack(anchor="w", padx=12, pady=12)
 
     def _render_table_details(self, host: ctk.CTkFrame, details: TableDetails) -> None:
