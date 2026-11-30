@@ -31,6 +31,7 @@ class PropertiesPanel(ctk.CTkFrame):
         get_active_connection: Callable[[], ConnectionResult | None] | None = None,
         owner_username: str | None = None,
         on_action: Callable[[str], None] | None = None,
+        on_back: Callable[[], None] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(master, fg_color=cx(theme, "bg_card"), corner_radius=0, **kwargs)
@@ -38,6 +39,7 @@ class PropertiesPanel(ctk.CTkFrame):
         self.get_active_connection = get_active_connection or (lambda: None)
         self.owner_username = owner_username
         self.on_action = on_action
+        self.on_back = on_back
         self._tab = "General"
         self._tab_btns: dict[str, ctk.CTkButton] = {}
         self._rows_host: ctk.CTkScrollableFrame | None = None

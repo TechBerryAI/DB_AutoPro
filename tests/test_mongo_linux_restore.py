@@ -21,14 +21,19 @@ from backend.services.mongo_tools import (
 )
 from backend.services.restore_catalog import describe_restore_command
 from backend.services.restore_service import RestoreService
-from backend.services.ssh_client import resolve_remote_mongorestore_path
+from backend.services.ssh_client import (
+    resolve_remote_mongodump_path,
+    resolve_remote_mongorestore_path,
+)
 
 STALE_DUMP = "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump"
 STALE_RESTORE = "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongorestore"
 DISCOVERED = (
     "/riya/standalone/mongodb-database-tools-ubuntu2204-x86_64-100.19.1/bin/mongorestore"
 )
+DISCOVERED_DUMP = DISCOVERED.replace("mongorestore", "mongodump")
 EXPLICIT = "/opt/custom/bin/mongorestore"
+EXPLICIT_DUMP = "/opt/custom/bin/mongodump"
 
 SSH = {
     "ssh_host": "192.168.0.73",
@@ -165,6 +170,35 @@ def test_discover_mongorestore_missing_raises(monkeypatch) -> None:
     )
     with pytest.raises(RuntimeError, match="mongorestore was not found"):
         resolve_remote_mongorestore_path(SSH, STALE_RESTORE)
+
+
+def test_discover_mongodump_skips_stale_path(monkeypatch) -> None:
+    commands: list[str] = []
+
+    def fake_run(*, command, **_kwargs):
+        commands.append(command)
+        if "test -x" in command:
+            return 1, "", ""
+        if "command -v mongodump" in command:
+            return 1, "", ""
+        if "find " in command:
+            return 0, DISCOVERED_DUMP + "\n", ""
+        return 1, "", ""
+
+    monkeypatch.setattr("backend.services.ssh_client.run_ssh_command", fake_run)
+    found = resolve_remote_mongodump_path(SSH, STALE_DUMP)
+    assert found == DISCOVERED_DUMP
+    assert not any(STALE_DUMP in cmd and "test -x" in cmd for cmd in commands)
+
+
+def test_discover_mongodump_uses_explicit_working_path(monkeypatch) -> None:
+    def fake_run(*, command, **_kwargs):
+        if EXPLICIT_DUMP in command and "test -x" in command:
+            return 0, EXPLICIT_DUMP + "\n", ""
+        raise AssertionError(f"discovery should not run when preferred exists: {command}")
+
+    monkeypatch.setattr("backend.services.ssh_client.run_ssh_command", fake_run)
+    assert resolve_remote_mongodump_path(SSH, EXPLICIT_DUMP) == EXPLICIT_DUMP
 
 
 def test_linux_restore_uses_mongo_credentials_and_discovered_binary(

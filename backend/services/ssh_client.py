@@ -219,20 +219,21 @@ def run_ssh_command(
 
 def ssh_options_from_connection(conn: Any) -> dict[str, Any]:
     """Extract SSH settings stored on a resolved connection profile."""
+    from backend.services.mongo_tools import is_placeholder_remote_mongo_path
+
     opts = conn.extra_options or {}
     if not opts.get("ssh_enabled"):
         return {}
     db_host = opts.get("db_host") or opts.get("mongo_host") or conn.host
+    raw_dump = str(opts.get("mongodump_path") or "").strip()
     return {
         "ssh_host": opts.get("ssh_host") or db_host,
         "fallback_host": db_host,
         "ssh_port": int(opts.get("ssh_port", 22)),
         "username": opts.get("linux_username", ""),
         "password": opts.get("linux_password", ""),
-        "mongodump_path": opts.get(
-            "mongodump_path",
-            "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump",
-        ),
+        # Never inject the stale /mnt/...100.17.0 default — discovery finds the real binary.
+        "mongodump_path": "" if is_placeholder_remote_mongo_path(raw_dump) else raw_dump,
         "remote_backup_dir": opts.get("remote_backup_dir", "/mnt/backup"),
     }
 
@@ -470,6 +471,7 @@ def ensure_remote_dir_writable_by_postgres(
 def ssh_options_for_backup(request: Any, conn: Any) -> dict[str, Any]:
     """Resolve SSH settings for a backup (connected profile or external Linux server)."""
     from backend.models.schemas import BackupSourceType
+    from backend.services.mongo_tools import is_placeholder_remote_mongo_path
 
     if (
         request.use_remote_exec
@@ -479,16 +481,14 @@ def ssh_options_for_backup(request: Any, conn: Any) -> dict[str, Any]:
         user = (request.external_ssh_username or "").strip()
         if not host or not user:
             return {}
+        raw_dump = str(getattr(request, "remote_binary_path", None) or "").strip()
         return {
             "ssh_host": host,
             "fallback_host": host,
             "ssh_port": int(request.external_ssh_port or 22),
             "username": user,
             "password": request.external_ssh_password or "",
-            "mongodump_path": (
-                request.remote_binary_path
-                or "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump"
-            ),
+            "mongodump_path": "" if is_placeholder_remote_mongo_path(raw_dump) else raw_dump,
             "remote_backup_dir": request.remote_output_dir or "/mnt/backup",
         }
     return ssh_options_from_connection(conn)
@@ -582,51 +582,67 @@ def _ssh_kwargs(ssh: dict[str, Any]) -> dict[str, Any]:
 
 
 def resolve_remote_mongodump_path(ssh: dict[str, Any], preferred_path: str | None = None) -> str:
-    """Locate a working mongodump binary on the Linux server over SSH."""
+    """Locate a working mongodump binary on the Linux server over SSH.
+
+    The configured path is tried first when it is a real install. The old
+    /mnt/...100.17.0 default is ignored so discovery can find tools under a
+    home directory, /opt, /usr, or another prefix.
+    """
+    from backend.services.mongo_tools import (
+        is_placeholder_remote_mongo_path,
+        sibling_mongo_tool_path,
+    )
+
     kwargs = _ssh_kwargs(ssh)
     candidates: list[str] = []
-
-    if preferred_path and preferred_path.strip():
-        candidates.append(preferred_path.strip())
-
-    default_glob = "/mnt/mongodb-database-tools-*/bin/mongodump"
-    if default_glob not in candidates:
-        candidates.append(default_glob)
+    preferred = sibling_mongo_tool_path(preferred_path, "mongodump")
+    if preferred:
+        candidates.append(preferred)
 
     for candidate in candidates:
-        if "*" in candidate:
-            cmd = f"ls -1 {candidate} 2>/dev/null | head -n 1"
-        else:
-            cmd = f"test -x {shlex.quote(candidate)} && echo {shlex.quote(candidate)}"
+        cmd = f"test -x {shlex.quote(candidate)} && echo {shlex.quote(candidate)}"
         exit_code, stdout, _stderr = run_ssh_command(command=cmd, timeout=30, **kwargs)
         if exit_code != 0:
             continue
-        for line in stdout.splitlines():
-            path = line.strip()
-            if path:
-                return path
+        found = _first_remote_binary_path(stdout)
+        if found:
+            return found
 
     discovery_cmds = (
         "command -v mongodump 2>/dev/null",
-        "ls -1 /mnt/mongodb-database-tools-*/bin/mongodump 2>/dev/null | head -n 1",
-        "find /mnt /usr /opt -maxdepth 6 -name mongodump -type f -perm -111 2>/dev/null | head -n 1",
+        (
+            "ls -1 "
+            "$HOME/mongodb-database-tools-*/bin/mongodump "
+            "$HOME/*/mongodb-database-tools-*/bin/mongodump "
+            "$HOME/*/*/mongodb-database-tools-*/bin/mongodump "
+            "/mnt/mongodb-database-tools-*/bin/mongodump "
+            "/opt/mongodb-database-tools-*/bin/mongodump "
+            "/usr/bin/mongodump /usr/local/bin/mongodump "
+            "2>/dev/null | head -n 1"
+        ),
+        (
+            "find $HOME /home /riya /opt /usr /usr/local /mnt /srv /data "
+            "-maxdepth 8 -name mongodump -type f -perm -111 "
+            "2>/dev/null | head -n 1"
+        ),
     )
     for cmd in discovery_cmds:
-        exit_code, stdout, _stderr = run_ssh_command(command=cmd, timeout=45, **kwargs)
+        exit_code, stdout, _stderr = run_ssh_command(command=cmd, timeout=60, **kwargs)
         if exit_code != 0:
             continue
-        for line in stdout.splitlines():
-            path = line.strip()
-            if path:
-                return path
+        found = _first_remote_binary_path(stdout)
+        if found:
+            return found
 
-    tried = preferred_path or "(not set)"
+    tried = (preferred_path or "").strip() or "(not set)"
+    if is_placeholder_remote_mongo_path(tried):
+        tried = "(auto-detect; previous /mnt Database Tools default is not used)"
+    host = str(ssh.get("ssh_host") or "the Linux server")
     raise RuntimeError(
-        "mongodump was not found on the Linux server.\n"
+        f"mongodump was not found on the Linux server ({host}).\n"
         f"Tried path: {tried}\n"
-        "Install MongoDB Database Tools on the server, or set the correct "
-        "'Mongodump binary' path in Backup (e.g. "
-        "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump)."
+        "Install MongoDB Database Tools on that server, or set the correct "
+        "'Mongodump binary' path in Backup."
     )
 
 

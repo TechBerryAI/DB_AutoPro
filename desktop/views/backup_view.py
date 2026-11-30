@@ -144,10 +144,10 @@ class BackupView(BaseView):
         self._sync_results_empty_state()
 
     def _init_remote_defaults(self) -> None:
-        default_dump = "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump"
-        if not self.remote_binary.get().strip():
-            self.remote_binary.insert(0, default_dump)
+        from backend.services.mongo_tools import is_placeholder_remote_mongo_path
 
+        # Leave Mongodump binary empty → auto-detect on the Linux host.
+        # Do not seed the stale /mnt/...100.17.0 path.
         saved = self._find_saved_server()
         if saved:
             if saved.backup_folder_name:
@@ -165,7 +165,7 @@ class BackupView(BaseView):
                     if hasattr(self, "other_dir_entry"):
                         self.other_dir_entry.delete(0, "end")
                         self.other_dir_entry.insert(0, preferred)
-            if saved.mongodump_path:
+            if saved.mongodump_path and not is_placeholder_remote_mongo_path(saved.mongodump_path):
                 self.remote_binary.delete(0, "end")
                 self.remote_binary.insert(0, saved.mongodump_path)
             if saved.local_output_dir and not self.output_dir_entry.get().strip():
@@ -177,11 +177,7 @@ class BackupView(BaseView):
                 )
                 self.collection_combo.set(saved.backup_collection)
 
-        browse_start = (
-            self.remote_dir_entry.get().strip()
-            or self._remote_output_dir
-            or "/mnt/backup"
-        )
+        browse_start = self._browse_start_path(self.remote_dir_entry)
         if self._ssh_available() and self._remote_browser:
             self._remote_browser.set_initial_path(browse_start)
 
@@ -377,8 +373,10 @@ class BackupView(BaseView):
         endpoint = c.endpoint_host if c else host
         ui_remote_dir = ""
         if hasattr(self, "remote_dir_entry"):
-            ui_remote_dir = self.remote_dir_entry.get().strip()
-        conn_remote_dir = getattr(c, "remote_backup_dir", "") if c else ""
+            ui_remote_dir = self._read_path_entry(self.remote_dir_entry)
+        conn_remote_dir = self._typed_remote_path(
+            getattr(c, "remote_backup_dir", "") if c else ""
+        )
         return {
             "ssh_enabled": True,
             "ssh_host": str(pick(c.ssh_host if c else None, saved.ssh_host if saved else None, endpoint)),
@@ -389,18 +387,31 @@ class BackupView(BaseView):
             "remote_backup_dir": str(
                 pick(
                     ui_remote_dir or conn_remote_dir,
-                    saved.remote_backup_dir if saved else "",
-                    self._remote_output_dir or "/mnt/backup",
+                    self._typed_remote_path(saved.remote_backup_dir if saved else ""),
+                    self._typed_remote_path(self._remote_output_dir) or "/",
                 )
             ),
-            "mongodump_path": str(
-                pick(
-                    getattr(c, "mongodump_path", "") if c else "",
-                    saved.mongodump_path if saved else "",
-                    "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump",
-                )
+            "mongodump_path": self._mongo_binary_override(
+                getattr(c, "mongodump_path", "") if c else "",
+                saved.mongodump_path if saved else "",
             ),
         }
+
+    def _mongo_binary_override(self, *fallbacks: str) -> str:
+        """Return a real mongodump path override, or '' for auto-detect."""
+        from backend.services.mongo_tools import is_placeholder_remote_mongo_path
+
+        candidates: list[str] = []
+        if hasattr(self, "remote_binary"):
+            try:
+                candidates.append(self.remote_binary.get().strip())
+            except Exception:
+                pass
+        candidates.extend(str(item or "").strip() for item in fallbacks)
+        for raw in candidates:
+            if raw and not is_placeholder_remote_mongo_path(raw):
+                return raw
+        return ""
 
     def _ssh_available(self) -> bool:
         settings = self._merged_ssh_settings()
@@ -438,13 +449,8 @@ class BackupView(BaseView):
             "ssh_port": port,
             "username": self.other_ssh_user.get().strip(),
             "password": self.other_ssh_password.get().strip(),
-            "remote_backup_dir": (
-                self.other_dir_entry.get().strip()
-                or self._remote_output_dir
-                or "/mnt/backup"
-            ),
-            "mongodump_path": self.remote_binary.get().strip()
-            or "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump",
+            "remote_backup_dir": self._browse_start_path(self.other_dir_entry),
+            "mongodump_path": self._mongo_binary_override(),
         }
 
     def _other_ssh_options(self) -> dict:
@@ -610,7 +616,7 @@ class BackupView(BaseView):
         self._other_connected_host = host
         self._cached_other_ssh = dict(ssh)
         self._ensure_remote_path_default()
-        remote_dir = self.other_dir_entry.get().strip() or self._remote_output_dir or "/mnt/backup"
+        remote_dir = self._browse_start_path(self.other_dir_entry)
         self._cached_other_ssh["remote_backup_dir"] = remote_dir
         self.other_ssh_status.configure(fg_color=self.theme.c("success_muted"))
         self.other_ssh_status_label.configure(
@@ -627,8 +633,7 @@ class BackupView(BaseView):
         )
         if self._other_browser:
             self._other_browser.set_enabled(True)
-            path = remote_dir or "/"
-            self._other_browser.load_directory(path)
+            self._other_browser.load_directory(remote_dir, fallback_to_root=True)
         self._update_ssh_status_label()
         self._update_command_preview()
 
@@ -677,12 +682,12 @@ class BackupView(BaseView):
         self._update_command_preview()
 
     def _on_other_dir_typed(self, _event=None) -> None:
-        path = self.other_dir_entry.get().strip()
+        path = self._read_path_entry(self.other_dir_entry)
         if path:
             try:
                 path = self._sanitize_remote_backup_dir(path)
             except ValueError:
-                path = self._remote_backup_folder(path)
+                path = self._typed_remote_path(self._remote_backup_folder(path))
             self._remote_output_dir = path
             if self._cached_other_ssh and path:
                 self._cached_other_ssh["remote_backup_dir"] = path
@@ -705,9 +710,9 @@ class BackupView(BaseView):
         if not server:
             return
         server.local_output_dir = self.output_dir_entry.get().strip()
-        server.remote_backup_dir = self.remote_dir_entry.get().strip()
+        server.remote_backup_dir = self._read_path_entry(self.remote_dir_entry)
         if self._is_mongodb_session():
-            server.mongodump_path = self.remote_binary.get().strip()
+            server.mongodump_path = self._mongo_binary_override()
             server.backup_folder_name = self.backup_folder_entry.get().strip()
             coll = self._selected_collection()
             server.backup_collection = coll or ""
@@ -872,6 +877,41 @@ class BackupView(BaseView):
             return parent if parent and parent != "." else "/"
         return cleaned
 
+    @staticmethod
+    def _typed_remote_path(raw: str) -> str:
+        """Return a usable absolute remote path, or '' for empty/placeholder text.
+
+        CustomTkinter often returns ``placeholder_text`` from ``CTkEntry.get()``
+        when the field looks empty, so reject anything that is not a real path.
+        """
+        text = (raw or "").strip().replace("\\", "/")
+        if not text:
+            return ""
+        lower = text.lower()
+        if (
+            "e.g." in lower
+            or "folder on the remote" in lower
+            or "type a folder" in lower
+            or "browse and click" in lower
+        ):
+            return ""
+        if not text.startswith("/"):
+            return ""
+        return text.rstrip("/") or "/"
+
+    def _read_path_entry(self, entry) -> str:
+        """Read a Server-path entry, ignoring CTk placeholder leakage."""
+        try:
+            return self._typed_remote_path(entry.get())
+        except Exception:
+            return ""
+
+    def _browse_start_path(self, entry=None) -> str:
+        """Best remote folder to open after SSH connect (never a placeholder)."""
+        typed = self._read_path_entry(entry) if entry is not None else ""
+        preferred = self._typed_remote_path(self._remote_output_dir)
+        return typed or preferred or "/"
+
     def _sanitize_remote_backup_dir(self, path: str, *, require_safe: bool = True) -> str:
         """Normalize a user-selected Server path folder.
 
@@ -880,7 +920,10 @@ class BackupView(BaseView):
         """
         from backend.services.ssh_client import is_unsafe_remote_backup_path
 
-        cleaned = self._remote_backup_folder(path)
+        typed = self._typed_remote_path(path)
+        if not typed:
+            return ""
+        cleaned = self._typed_remote_path(self._remote_backup_folder(typed))
         if not cleaned:
             return ""
         if require_safe and is_unsafe_remote_backup_path(cleaned):
@@ -899,7 +942,7 @@ class BackupView(BaseView):
             entry = self.remote_dir_entry
         else:
             return
-        current = entry.get().strip()
+        current = self._read_path_entry(entry)
         if current:
             try:
                 safe = self._sanitize_remote_backup_dir(current)
@@ -910,7 +953,14 @@ class BackupView(BaseView):
                 entry.insert(0, safe)
                 self._remote_output_dir = safe
             return
-        default = (self._remote_output_dir or "").strip()
+        # Clear leaked placeholder text so the field is truly empty again.
+        try:
+            raw = entry.get().strip()
+        except Exception:
+            raw = ""
+        if raw and not self._typed_remote_path(raw):
+            entry.delete(0, "end")
+        default = self._typed_remote_path(self._remote_output_dir)
         if not default:
             return
         try:
@@ -924,12 +974,12 @@ class BackupView(BaseView):
         self._remote_output_dir = default
 
     def _on_remote_dir_typed(self, _event=None) -> None:
-        path = self.remote_dir_entry.get().strip()
+        path = self._read_path_entry(self.remote_dir_entry)
         if path:
             try:
                 path = self._sanitize_remote_backup_dir(path)
             except ValueError:
-                path = self._remote_backup_folder(path)
+                path = self._typed_remote_path(self._remote_backup_folder(path))
             self._remote_output_dir = path
         self._update_command_preview()
 
@@ -1418,7 +1468,12 @@ class BackupView(BaseView):
         self.remote_binary_label = self._win_label(
             self.remote_frame, "Mongodump binary", row=0, column=0, sticky="e", pady=4, padx=(0, 8)
         )
-        self.remote_binary = win_entry(self.remote_frame, self.theme, width=280)
+        self.remote_binary = win_entry(
+            self.remote_frame,
+            self.theme,
+            placeholder="Auto-detect on Linux (optional override)",
+            width=280,
+        )
         self.remote_binary.grid(row=0, column=1, pady=4, sticky="ew")
         self.remote_binary.bind("<KeyRelease>", lambda _e: self._update_command_preview())
 
@@ -3089,7 +3144,8 @@ class BackupView(BaseView):
                     self.after(
                         100,
                         lambda: self._remote_browser.load_directory(
-                            self.remote_dir_entry.get().strip() or self._remote_output_dir
+                            self._browse_start_path(self.remote_dir_entry),
+                            fallback_to_root=True,
                         ),
                     )
 
@@ -3188,11 +3244,13 @@ class BackupView(BaseView):
         remote_dir = ""
 
         if source == BackupSourceType.CONNECTED_SERVER:
-            remote_dir = self.remote_dir_entry.get().strip()
+            remote_dir = self._read_path_entry(self.remote_dir_entry)
             if not remote_dir and self._remote_browser:
-                remote_dir = self._remote_browser.get_selected_path().strip()
+                remote_dir = self._typed_remote_path(
+                    self._remote_browser.get_selected_path()
+                )
             if not remote_dir:
-                remote_dir = (self._remote_output_dir or "").strip()
+                remote_dir = self._typed_remote_path(self._remote_output_dir)
             remote_dir = self._sanitize_remote_backup_dir(remote_dir)
             if not remote_dir:
                 raise ValueError(
@@ -3224,11 +3282,13 @@ class BackupView(BaseView):
                 raise ValueError(
                     "Remote Linux Server backup requires SSH host, username, and password."
                 )
-            remote_dir = self.other_dir_entry.get().strip()
+            remote_dir = self._read_path_entry(self.other_dir_entry)
             if not remote_dir and self._other_browser:
-                remote_dir = self._other_browser.get_selected_path().strip()
+                remote_dir = self._typed_remote_path(
+                    self._other_browser.get_selected_path()
+                )
             if not remote_dir:
-                remote_dir = (self._remote_output_dir or "").strip()
+                remote_dir = self._typed_remote_path(self._remote_output_dir)
             remote_dir = self._sanitize_remote_backup_dir(remote_dir)
             if not remote_dir:
                 raise ValueError(
@@ -3298,7 +3358,7 @@ class BackupView(BaseView):
             backup_source=source,
             use_remote_exec=remote,
             remote_binary_path=(
-                self.remote_binary.get().strip() or None
+                self._mongo_binary_override() or None
                 if self._is_mongodb_session()
                 else None
             ),
@@ -3350,12 +3410,12 @@ class BackupView(BaseView):
             request = self._build_request()
             preview = describe_backup_command(request)
             if self._is_other_server_backup():
-                dest = self.other_dir_entry.get().strip() or self._remote_output_dir
+                dest = self._browse_start_path(self.other_dir_entry)
                 host = self.other_ssh_host.get().strip()
                 if dest:
                     preview = f"{preview}\n# Remote Linux Server ({host}) path: {dest}"
             elif self._is_connected_server_backup():
-                dest = self.remote_dir_entry.get().strip() or self._remote_output_dir
+                dest = self._browse_start_path(self.remote_dir_entry)
                 if dest:
                     preview = f"{preview}\n# Linux Server path: {dest}"
             else:
@@ -3488,12 +3548,12 @@ class BackupView(BaseView):
         list_remote = self._is_remote_backup()
         local_dir = self.output_dir_entry.get().strip() or self._local_output_dir
         if self._is_other_server_backup():
-            remote_dir = self.other_dir_entry.get().strip() or self._remote_output_dir
+            remote_dir = self._browse_start_path(self.other_dir_entry)
             ssh_override = self._cached_other_ssh or (
                 self._read_other_ssh_fields() if self._other_ssh_ready() else None
             )
         else:
-            remote_dir = self.remote_dir_entry.get().strip() or self._remote_output_dir
+            remote_dir = self._browse_start_path(self.remote_dir_entry)
             ssh_override = None
         if not list_remote and not local_dir:
             self.results.delete("1.0", "end")

@@ -136,6 +136,21 @@ class ClassicWorkspaceView(BaseView):
             text_color=cx(self.theme, "text_muted"),
         )
         self._breadcrumb.pack(side="left", padx=8)
+        self._crumb_back = ctk.CTkButton(
+            self._crumb_bar,
+            text="← Back",
+            width=64,
+            height=18,
+            corner_radius=3,
+            fg_color=cx(self.theme, "bg_card"),
+            hover_color=cx(self.theme, "bg_card_hover"),
+            border_width=1,
+            border_color=cx(self.theme, "border"),
+            text_color=cx(self.theme, "primary"),
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            command=self._back_to_workspace,
+        )
+        self._crumb_back.pack(side="right", padx=8, pady=2)
 
         self._props_host = ctk.CTkFrame(self._right, fg_color=cx(self.theme, "bg_card"), corner_radius=0)
         self._props_host.pack(fill="both", expand=True)
@@ -425,6 +440,18 @@ class ClassicWorkspaceView(BaseView):
         elif key == "logs" and hasattr(page, "apply_log_filter"):
             page.apply_log_filter(extra.get("log_filter"))
 
+    def _back_to_workspace(self) -> None:
+        """Return from Properties to the Workspace dashboard."""
+        self.show_embedded_page("dashboard")
+        if self.explorer and hasattr(self.explorer, "select_workspace"):
+            try:
+                self.explorer.select_workspace()
+            except Exception:
+                pass
+        self._set_status("Workspace")
+        if self._breadcrumb is not None and self._breadcrumb.winfo_exists():
+            self._breadcrumb.configure(text="Workspace")
+
     def _show_server_properties(self, name: str) -> None:
         """Show a registered database in the in-workspace Properties panel."""
         self.show_admin_panes()
@@ -439,6 +466,8 @@ class ClassicWorkspaceView(BaseView):
         )
         if self.properties:
             self.properties.show_node(node)
+        if self._breadcrumb is not None and self._breadcrumb.winfo_exists():
+            self._breadcrumb.configure(text=f"Workspace  ›  {name}")
         self._set_status(f"Properties · {name}")
 
     def _build_menu_strip(self) -> None:
@@ -535,7 +564,6 @@ class ClassicWorkspaceView(BaseView):
             ops_m.add_command(label="Patching", command=lambda: self._nav("patching"))
 
             tools_m = _menu()
-            tools_m.add_command(label="SQL Console", command=lambda: self._nav("databases"))
             tools_m.add_command(label="Monitor", command=lambda: self._nav("audit"))
             tools_m.add_command(label="Execution Log", command=lambda: self._nav("logs"))
             tools_m.add_command(label="Audit Log", command=lambda: self._nav("audit"))

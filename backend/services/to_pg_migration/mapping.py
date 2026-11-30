@@ -168,6 +168,19 @@ def map_column(kind: str, data_type: str, *, length=None, precision=None, scale=
     return pg_type, lossy, None
 
 
+def mongo_doc_payload(document: object) -> dict | list | str | None:
+    """Return a JSON-round-trippable copy of a Mongo document for JSONB storage.
+
+    ObjectId, datetime, Binary, and other BSON types become strings (or nested
+    JSON) so PostgreSQL COPY never sees raw pymongo types.
+    """
+    if document is None:
+        return None
+    if isinstance(document, (dict, list)):
+        return json.loads(json.dumps(document, default=str))
+    return json.loads(json.dumps(document, default=str))
+
+
 def adapt_value(value: object, pg_type: str) -> object:
     if value is None:
         return None
