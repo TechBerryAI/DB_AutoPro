@@ -99,17 +99,7 @@ class RestoreView(BaseView):
         saved = self._find_saved_server()
         if saved and saved.remote_backup_dir:
             self._remote_backup_root = saved.remote_backup_dir
-        if self._is_mongodb_session():
-            from backend.services.mongo_tools import sibling_mongo_tool_path
-
-            saved_path = sibling_mongo_tool_path(
-                saved.mongodump_path if saved else None,
-                "mongorestore",
-            )
-            current = self.remote_binary.get().strip()
-            if saved_path and not current:
-                self.remote_binary.delete(0, "end")
-                self.remote_binary.insert(0, saved_path)
+        # Mongorestore path is auto-detected on the Linux server (no UI override).
         self._sync_source_fields()
 
     def _ssh_options(self) -> dict:
@@ -864,33 +854,6 @@ class RestoreView(BaseView):
         )
         self.restore_target_hint.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        self.remote_binary_frame = self._transparent(form)
-        self.remote_binary_frame.grid(row=11, column=0, columnspan=2, pady=4, sticky="ew")
-        self.remote_binary_frame.grid_columnconfigure(1, weight=1)
-
-        self._win_label(
-            self.remote_binary_frame,
-            "Mongorestore binary",
-            row=0,
-            column=0,
-            sticky="e",
-            pady=4,
-            padx=(0, 8),
-        )
-        self.remote_binary = win_entry(
-            self.remote_binary_frame,
-            self.theme,
-            placeholder="Leave blank to auto-detect on the Linux server",
-            width=280,
-        )
-        self.remote_binary.grid(row=0, column=1, pady=4, sticky="ew")
-        self.remote_binary.bind("<KeyRelease>", lambda _e: self._update_command_preview())
-        self._win_hint(
-            self.remote_binary_frame,
-            "Leave blank unless mongorestore is outside PATH and not under a usual install folder.",
-            wraplength=520,
-        ).grid(row=1, column=1, sticky="w")
-
         self.gzip_var = ctk.BooleanVar(value=False)
         self.gzip_cb = win_check(
             form,
@@ -1448,7 +1411,6 @@ class RestoreView(BaseView):
         is_mongo = self._is_mongodb_session()
         is_mssql = self._is_mssql_session()
         scope = self._selected_scope() if is_mongo else None
-        server_on = self._is_server_restore()
 
         if hasattr(self, "mssql_frame"):
             if is_mssql:
@@ -1463,7 +1425,6 @@ class RestoreView(BaseView):
             self.scope_col.grid()
             self.restore_scope.configure(state="normal")
             self.database_hint.pack(anchor="w", pady=(6, 0))
-            self.remote_binary_frame.grid(row=11, column=0, columnspan=2, padx=16, pady=10, sticky="ew")
             if scope == MongoRestoreScope.ALL_DATABASES:
                 self.database.configure(state="disabled")
                 self.database_hint.configure(
@@ -1490,12 +1451,10 @@ class RestoreView(BaseView):
                 self.gzip_cb.grid()
             else:
                 self.gzip_cb.grid_remove()
-            self.remote_binary.configure(state="normal" if server_on else "disabled")
         elif is_mssql:
             self.scope_label.grid_remove()
             self.scope_col.grid_remove()
             self.restore_scope.configure(state="disabled")
-            self.remote_binary_frame.grid_remove()
             self.collection_frame.grid_remove()
             self.gzip_cb.grid_remove()
             self.drop_cb.grid_remove()
@@ -1509,7 +1468,6 @@ class RestoreView(BaseView):
             self.scope_label.grid_remove()
             self.scope_col.grid_remove()
             self.restore_scope.configure(state="disabled")
-            self.remote_binary_frame.grid_remove()
             self.collection_frame.grid_remove()
             self.gzip_cb.grid_remove()
             self.database.configure(state="normal")
@@ -1640,7 +1598,7 @@ class RestoreView(BaseView):
             restore_source=source_type,
             restore_target=restore_target,
             use_remote_exec=False if is_mssql else server_restore,
-            remote_binary_path=None if is_mssql else (self.remote_binary.get().strip() or None),
+            remote_binary_path=None,
             remote_source_dir=None if is_mssql else remote_source,
             external_ssh_host=None if is_mssql else external_host,
             external_ssh_port=22 if is_mssql else external_port,

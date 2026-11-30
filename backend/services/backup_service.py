@@ -470,7 +470,11 @@ class BackupService:
         dump_dir = output_path.with_suffix("")
         dump_dir.mkdir(parents=True, exist_ok=True)
 
+        from backend.services.mongo_tools import is_placeholder_remote_mongo_path
+
         preferred_dump = request.remote_binary_path or ssh.get("mongodump_path") or None
+        if preferred_dump and is_placeholder_remote_mongo_path(str(preferred_dump)):
+            preferred_dump = None
         if progress_callback:
             progress_callback(0.2, "Locating mongodump on Linux server...")
         try:
@@ -548,18 +552,28 @@ class BackupService:
         conn,
         progress_callback: Callable[[float, str], None] | None,
     ) -> Path:
+        import tempfile
+
+        from backend.models.schemas import BackupSourceType
+        from backend.services.mongo_tools import is_placeholder_remote_mongo_path
         from backend.services.ssh_client import (
             build_mongodump_remote_command,
+            download_remote_directory,
+            ensure_remote_backup_dir,
             flatten_remote_mongodump_output,
-            resolve_remote_mongo_endpoint,
             remote_backup_folder_name,
+            remote_posix_path,
+            remove_remote_path,
+            resolve_remote_mongo_endpoint,
             resolve_remote_mongodump_path,
             run_ssh_command,
             ssh_options_for_backup,
+            ssh_options_from_connection,
+            upload_remote_directory,
         )
 
-        ssh = ssh_options_for_backup(request, conn)
-        if not ssh:
+        dest_ssh = ssh_options_for_backup(request, conn)
+        if not dest_ssh:
             raise BackupError(
                 "Remote MongoDB backup requires Linux SSH credentials. "
                 "Use Linux Server (connection SSH) or Remote Linux Server (enter SSH below)."
@@ -567,43 +581,80 @@ class BackupService:
 
         preferred_dump = (
             request.remote_binary_path
-            or ssh.get("mongodump_path")
+            or dest_ssh.get("mongodump_path")
             or None
         )
+        if preferred_dump and is_placeholder_remote_mongo_path(str(preferred_dump)):
+            preferred_dump = None
+
+        # Remote Linux Server is often just storage. Prefer mongodump on the
+        # MongoDB connection SSH host, then copy the dump to the destination.
+        exec_ssh = dest_ssh
+        discovery_errors: list[str] = []
+        mongodump_path: str | None = None
+        ssh_candidates: list[tuple[str, dict]] = []
+        conn_ssh = ssh_options_from_connection(conn)
+        other = getattr(request, "backup_source", None) == BackupSourceType.OTHER_SERVER
+        if (
+            other
+            and conn_ssh
+            and str(conn_ssh.get("ssh_host") or "").strip()
+            and str(conn_ssh.get("ssh_host")) != str(dest_ssh.get("ssh_host"))
+        ):
+            ssh_candidates.append(("MongoDB server", conn_ssh))
+        ssh_candidates.append(("backup destination", dest_ssh))
+
         if progress_callback:
-            progress_callback(0.2, "Locating mongodump on Linux server...")
-        try:
-            mongodump_path = resolve_remote_mongodump_path(ssh, preferred_dump)
-        except RuntimeError as exc:
-            raise BackupError(str(exc)) from exc
-        if progress_callback:
-            progress_callback(0.25, f"Using mongodump: {mongodump_path}")
+            progress_callback(0.15, "Locating mongodump on Linux...")
+        for label, ssh_try in ssh_candidates:
+            try:
+                mongodump_path = resolve_remote_mongodump_path(ssh_try, preferred_dump)
+                exec_ssh = ssh_try
+                if progress_callback:
+                    progress_callback(
+                        0.22,
+                        f"Using mongodump on {label} ({ssh_try.get('ssh_host')}): {mongodump_path}",
+                    )
+                break
+            except RuntimeError as exc:
+                discovery_errors.append(f"{label} ({ssh_try.get('ssh_host')}): {exc}")
+        if not mongodump_path:
+            raise BackupError(
+                "mongodump was not found on any reachable Linux host.\n"
+                + "\n".join(discovery_errors)
+            )
 
         selected_dir = (request.remote_output_dir or "").strip()
-        backup_root = selected_dir or ssh.get("remote_backup_dir") or ""
+        backup_root = selected_dir or dest_ssh.get("remote_backup_dir") or ""
         opts = conn.extra_options or {}
         auth_db = opts.get("auth_source") or opts.get("authSource") or "admin"
         db = self._mongo_target_database(request)
         try:
-            mongo_host, mongo_port = resolve_remote_mongo_endpoint(conn, ssh, prefer_loopback=True)
+            mongo_host, mongo_port = resolve_remote_mongo_endpoint(
+                conn, exec_ssh, prefer_loopback=True
+            )
         except RuntimeError as exc:
             raise BackupError(str(exc)) from exc
 
-        from backend.services.ssh_client import ensure_remote_backup_dir
-
         try:
             backup_root = ensure_remote_backup_dir(
-                ssh,
+                dest_ssh,
                 backup_root or None,
                 allow_fallback=not bool(selected_dir),
             )
         except RuntimeError as exc:
             raise BackupError(str(exc)) from exc
 
-        remote_out = f"{backup_root.rstrip('/')}/{remote_backup_folder_name(request.backup_folder_name, db or 'all')}"
+        folder = remote_backup_folder_name(request.backup_folder_name, db or "all")
+        remote_out = f"{backup_root.rstrip('/')}/{folder}"
+        same_host = str(exec_ssh.get("ssh_host")) == str(dest_ssh.get("ssh_host"))
+        dump_target = remote_out if same_host else f"/tmp/{folder}"
 
         if progress_callback:
-            progress_callback(0.3, "Running mongodump on Linux server...")
+            progress_callback(
+                0.3,
+                f"Running mongodump on {exec_ssh.get('ssh_host')} → {dump_target}...",
+            )
 
         remote_cmd = build_mongodump_remote_command(
             mongodump_path=mongodump_path,
@@ -613,16 +664,16 @@ class BackupService:
             password=conn.password,
             auth_database=str(auth_db),
             database=db,
-            output_dir=remote_out,
+            output_dir=dump_target,
             collection=request.collection,
             gzip=bool(request.gzip_archive),
         )
         exit_code, stdout, stderr = run_ssh_command(
-            ssh_host=ssh["ssh_host"],
-            fallback_host=ssh["fallback_host"],
-            ssh_port=ssh["ssh_port"],
-            username=ssh["username"],
-            password=ssh["password"],
+            ssh_host=exec_ssh["ssh_host"],
+            fallback_host=exec_ssh["fallback_host"],
+            ssh_port=exec_ssh["ssh_port"],
+            username=exec_ssh["username"],
+            password=exec_ssh["password"],
             command=remote_cmd,
             timeout=1800,
         )
@@ -631,17 +682,37 @@ class BackupService:
             if "No such file or directory" in detail and "mongodump" in detail:
                 detail += (
                     "\n\nThe mongodump binary path is wrong on the Linux server. "
-                    "Update 'Mongodump binary' in Backup, or install MongoDB Database Tools under /mnt."
+                    "Update 'Mongodump binary' in Backup, or install MongoDB Database Tools."
                 )
             raise BackupError(f"Remote mongodump failed: {detail}")
 
         if db:
-            flatten_remote_mongodump_output(ssh, remote_out, db)
+            flatten_remote_mongodump_output(exec_ssh, dump_target, db)
+
+        if not same_host:
+            if progress_callback:
+                progress_callback(
+                    0.7,
+                    f"Copying backup to Remote Linux Server {dest_ssh.get('ssh_host')}:{remote_out}...",
+                )
+            try:
+                with tempfile.TemporaryDirectory(prefix="db_autopro_mongo_") as tmp:
+                    local_dump = Path(tmp) / folder
+                    download_remote_directory(exec_ssh, dump_target, local_dump)
+                    upload_remote_directory(dest_ssh, local_dump, remote_out)
+            except Exception as exc:
+                raise BackupError(
+                    f"mongodump succeeded on {exec_ssh.get('ssh_host')}, but copying "
+                    f"to {dest_ssh.get('ssh_host')}:{remote_out} failed: {exc}"
+                ) from exc
+            finally:
+                try:
+                    remove_remote_path(exec_ssh, dump_target)
+                except RuntimeError:
+                    logger.warning("Could not remove staging folder: %s", dump_target)
 
         if progress_callback:
-            progress_callback(1.0, "Remote backup completed")
-
-        from backend.services.ssh_client import remote_posix_path
+            progress_callback(1.0, f"Remote backup completed on {dest_ssh.get('ssh_host')}")
 
         return remote_posix_path(remote_out)
 

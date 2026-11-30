@@ -620,14 +620,36 @@ def describe_backup_command(request: BackupRequest) -> str:
             f"--authenticationDatabase {auth_db}"
         )
         if request.use_remote_exec or opts.get("ssh_enabled"):
-            mongodump = (
+            from backend.models.schemas import BackupSourceType
+            from backend.services.mongo_tools import is_placeholder_remote_mongo_path
+
+            raw_dump = (
                 request.remote_binary_path
                 or opts.get("mongodump_path")
-                or "/mnt/mongodb-database-tools-ubuntu2204-x86_64-100.17.0/bin/mongodump"
+                or ""
+            )
+            mongodump = (
+                "(auto-detect mongodump)"
+                if is_placeholder_remote_mongo_path(str(raw_dump))
+                else str(raw_dump)
             )
             out_dir = request.remote_output_dir or opts.get("remote_backup_dir") or "/mnt/backup"
             ssh_user = opts.get("linux_username", "linux_user")
             ssh_host = opts.get("ssh_host") or mongo_host
+            other = (
+                request.use_remote_exec
+                and request.backup_source == BackupSourceType.OTHER_SERVER
+            )
+            if other:
+                dest_host = (request.external_ssh_host or "remote_host").strip()
+                dest_user = (request.external_ssh_username or "linux_user").strip()
+                return (
+                    f"ssh {ssh_user}@{ssh_host} → "
+                    f"{mongodump} --host {mongo_host} --port {mongo_port} "
+                    f"{auth}{db_arg}{coll} --out /tmp/{folder_name}\n"
+                    f"# then copy dump to Remote Linux Server "
+                    f"{dest_user}@{dest_host}:{out_dir}/{folder_name}"
+                )
             if request.use_remote_exec:
                 local_dir = request.local_output_dir or "<this PC backups folder>"
                 return (

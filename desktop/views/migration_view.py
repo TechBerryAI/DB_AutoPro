@@ -2013,6 +2013,8 @@ class MigrationView(BaseView):
             target_conn = target.open_connection()
             session = PostgresTargetSession(target_conn)
             if source_kind == MONGODB:
+                from backend.services.to_pg_migration.mapping import mongo_doc_payload
+
                 mongo_client = source._get_client()
                 mongo_db = mongo_client[self._side_database("source") or source.config.database]
 
@@ -2022,7 +2024,8 @@ class MigrationView(BaseView):
                         if cancel.is_set():
                             return
                         ident = document.get("_id")
-                        batch.append((str(ident), document))
+                        # JSONB-safe copy so ObjectId/Binary never reach COPY as raw BSON.
+                        batch.append((str(ident), mongo_doc_payload(document)))
                         if len(batch) >= batch_size:
                             yield batch
                             batch = []
@@ -2030,7 +2033,8 @@ class MigrationView(BaseView):
                         yield batch
 
                 def count_source(table: str) -> int:
-                    return int(mongo_db[table].estimated_document_count())
+                    # Exact count — estimated_document_count can disagree with PG count(*).
+                    return int(mongo_db[table].count_documents({}))
             else:
                 source_conn = source.open_connection()
                 if source_kind == MYSQL:

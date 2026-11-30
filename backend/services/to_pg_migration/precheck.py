@@ -115,7 +115,16 @@ def assess_to_pg(
         )
 
     if source_kind == "mongodb":
-        chosen = selected_tables or list(mongo_collections or [])
+        available = list(mongo_collections or [])
+        chosen = selected_tables or available
+        if selected_tables:
+            missing = [name for name in chosen if name not in available]
+            if missing:
+                return _stop(
+                    report,
+                    "tables",
+                    "Selected collections are not on the source: " + ", ".join(missing),
+                )
         if not chosen:
             return _stop(report, "tables", "The MongoDB database has no collections to migrate.")
         specs = [mongo_spec(name) for name in chosen]

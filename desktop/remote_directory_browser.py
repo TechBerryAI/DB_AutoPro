@@ -101,26 +101,42 @@ class RemoteDirectoryBrowser(ctk.CTkFrame):
     def get_selected_path(self) -> str:
         return self._selected_path
 
-    def set_initial_path(self, path: str) -> None:
-        if path.strip():
-            self.load_directory(path.strip())
+    @staticmethod
+    def _normalize_remote_path(path: str) -> str:
+        text = (path or "").strip().replace("\\", "/")
+        if not text or not text.startswith("/") or "e.g." in text.lower():
+            return "/"
+        return text.rstrip("/") or "/"
 
-    def load_directory(self, path: str) -> None:
+    def set_initial_path(self, path: str) -> None:
+        normalized = self._normalize_remote_path(path)
+        if normalized:
+            self.load_directory(normalized, fallback_to_root=True)
+
+    def load_directory(self, path: str, *, fallback_to_root: bool = False) -> None:
         if not self.winfo_exists():
             return
-        self._current_path = path.rstrip("/") or "/"
+        self._current_path = self._normalize_remote_path(path)
         try:
             self.path_entry.configure(state="normal")
             self.path_entry.delete(0, "end")
             self.path_entry.insert(0, self._current_path)
-            self.status_label.configure(text=f"Connecting to list {self._current_path}...")
+            self.status_label.configure(
+                text=f"Connecting to list {self._current_path}...",
+                text_color=self.theme.c("text_muted"),
+            )
             self._clear_list()
         except Exception:
             return
 
+        requested = self._current_path
+        allow_fallback = fallback_to_root and requested != "/"
+
         def task() -> None:
             error_msg: str | None = None
             entries: list[dict] = []
+            listed_path = requested
+            fell_back = False
             try:
                 ssh = self._get_ssh()
                 if not ssh:
@@ -133,15 +149,34 @@ class RemoteDirectoryBrowser(ctk.CTkFrame):
                     raise RuntimeError("Enter the Linux SSH username first.")
                 if not str(ssh.get("password") or ""):
                     raise RuntimeError("Enter the Linux SSH password first.")
-                entries = list_remote_directory(ssh, self._current_path)
+                try:
+                    entries = list_remote_directory(ssh, requested)
+                except Exception as first_exc:
+                    if not allow_fallback or "not found" not in str(first_exc).lower():
+                        raise
+                    listed_path = "/"
+                    fell_back = True
+                    entries = list_remote_directory(ssh, "/")
             except Exception as exc:
                 # Capture message now — Python 3 clears `exc` after the except block,
                 # which would leave the UI stuck on "Loading..." forever.
                 error_msg = str(exc) or exc.__class__.__name__
+                fell_back = False
 
             if not self.winfo_exists():
                 return
-            self.after(0, lambda e=entries, err=error_msg: self._show_entries(e, err))
+            note = (
+                f"Path not found ({requested}) — showing / instead. "
+                "Open a folder, then click Select folder."
+                if fell_back and not error_msg
+                else None
+            )
+            self.after(
+                0,
+                lambda e=entries, err=error_msg, p=listed_path, n=note: self._show_entries(
+                    e, err, listed_path=p, status_note=n
+                ),
+            )
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -164,9 +199,24 @@ class RemoteDirectoryBrowser(ctk.CTkFrame):
         for child in self.list_frame.winfo_children():
             child.destroy()
 
-    def _show_entries(self, entries: list[dict], error: str | None) -> None:
+    def _show_entries(
+        self,
+        entries: list[dict],
+        error: str | None,
+        *,
+        listed_path: str | None = None,
+        status_note: str | None = None,
+    ) -> None:
         if not self.winfo_exists():
             return
+        if listed_path:
+            self._current_path = listed_path
+            try:
+                self.path_entry.configure(state="normal")
+                self.path_entry.delete(0, "end")
+                self.path_entry.insert(0, self._current_path)
+            except Exception:
+                pass
         self._entries = entries
         self._clear_list()
         if error:
@@ -176,10 +226,15 @@ class RemoteDirectoryBrowser(ctk.CTkFrame):
             )
             return
         self.status_label.configure(text_color=self.theme.c("text_muted"))
-        if not entries:
+        if status_note:
+            self.status_label.configure(text=status_note)
+        elif not entries:
             self.status_label.configure(text=f"Empty folder: {self._current_path}")
             return
-        self.status_label.configure(text=f"{len(entries)} items in {self._current_path}")
+        else:
+            self.status_label.configure(text=f"{len(entries)} items in {self._current_path}")
+        if not entries:
+            return
         for idx, entry in enumerate(entries):
             prefix = "[DIR] " if entry["is_dir"] else "[FILE] "
             size = entry.get("size", 0)
@@ -275,12 +330,11 @@ class RemoteDirectoryBrowser(ctk.CTkFrame):
         self.load_directory(parent)
 
     def _on_path_enter(self, _event=None) -> None:
-        path = self.path_entry.get().strip()
-        if path:
-            self.load_directory(path)
+        path = self._normalize_remote_path(self.path_entry.get())
+        self.load_directory(path, fallback_to_root=True)
 
     def _refresh(self) -> None:
-        self.load_directory(self._current_path)
+        self.load_directory(self._current_path, fallback_to_root=True)
 
     def _select_current_folder(self) -> None:
         self._selected_path = self._current_path

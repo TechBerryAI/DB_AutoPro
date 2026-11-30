@@ -54,7 +54,7 @@ def run_to_pg_migration(
     for spec in specs:
         if cancel.is_set():
             return _finish("Cancelled", "Cancellation was requested before this table. Committed PostgreSQL tables were not rolled back.", outcomes, migration_id)
-        if spec.name in conflicts and strategy == STRATEGY_SKIP and scope != SCOPE_DATA:
+        if spec.name in conflicts and strategy == STRATEGY_SKIP:
             outcomes.append(Outcome(spec.name, "skipped", "The existing PostgreSQL table was left unchanged."))
             done += 1
             _progress(on_progress, done, total, spec.name)

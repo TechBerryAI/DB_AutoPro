@@ -5,8 +5,19 @@ from __future__ import annotations
 import json
 import threading
 
-from backend.services.pg_migration.precheck import SCOPE_SCHEMA, SCOPE_SCHEMA_AND_DATA, STRATEGY_SKIP
-from backend.services.to_pg_migration.mapping import adapt_value, format_copy_rows, map_column, quote_pg
+from backend.services.pg_migration.precheck import (
+    SCOPE_DATA,
+    SCOPE_SCHEMA,
+    SCOPE_SCHEMA_AND_DATA,
+    STRATEGY_SKIP,
+)
+from backend.services.to_pg_migration.mapping import (
+    adapt_value,
+    format_copy_rows,
+    map_column,
+    mongo_doc_payload,
+    quote_pg,
+)
 from backend.services.to_pg_migration.schema import TableSpec, ColumnSpec, create_table_sql, insert_sql, mongo_spec
 from backend.services.to_pg_migration.engine import run_to_pg_migration
 from backend.services.to_pg_migration.precheck import assess_to_pg
@@ -183,3 +194,104 @@ def test_precheck_accepts_mongodb_collections_and_builds_a_plan():
         count_source=lambda _name: 0, cancel=threading.Event(),
     )
     assert started.status == "Completed and verified"
+
+
+def test_precheck_rejects_unknown_mongodb_collection_names():
+    def target_query(sql):
+        if "version()" in sql:
+            return [{"version": "PostgreSQL 16", "database_name": "app"}]
+        return []
+
+    report = assess_to_pg(
+        lambda _sql: [],
+        target_query,
+        source_kind="mongodb",
+        scope=SCOPE_SCHEMA,
+        selected_tables=["orders", "nope"],
+        strategy=STRATEGY_SKIP,
+        confirm_replace=False,
+        accept_unproven_backup=True,
+        batch_size=100,
+        statement_timeout_ms=0,
+        expected_database="app",
+        mongo_collections=["orders", "items"],
+        source_database="shop",
+    )
+    assert not report.ready
+    assert any(
+        check.code == "tables" and "nope" in check.summary
+        for check in report.checks
+    )
+
+
+def test_data_only_skip_leaves_existing_postgresql_table_unchanged():
+    spec = mongo_spec("orders")
+    target = _Target()
+    result = run_to_pg_migration(
+        [spec],
+        ["orders"],
+        scope=SCOPE_DATA,
+        strategy=STRATEGY_SKIP,
+        batch_size=10,
+        fetch_batches=lambda *_args: iter(()),
+        target=target,
+        count_source=lambda _name: 0,
+        cancel=threading.Event(),
+        migration_id="to-pg-data-skip",
+    )
+    assert result.status == "Completed with warnings"
+    assert result.outcomes[0].action == "skipped"
+    assert target.statements == []
+    assert target.batches == []
+
+
+def test_mongo_documents_copy_into_jsonb_and_verify_with_exact_count():
+    """Simulated Mongo fetch → _id TEXT + doc JSONB, verified with exact count."""
+    class FakeObjectId:
+        def __str__(self) -> str:
+            return "507f1f77bcf86cd799439011"
+
+    docs = [
+        {"_id": FakeObjectId(), "sku": "A1", "nested": {"qty": 2}},
+        {"_id": "legacy-2", "sku": "B2", "tags": ["x", "y"]},
+    ]
+
+    def fetch(_table, _columns, batch_size, _cancel):
+        batch = []
+        for document in docs:
+            batch.append((str(document["_id"]), mongo_doc_payload(document)))
+            if len(batch) >= batch_size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+
+    spec = mongo_spec("orders")
+    target = _Target()
+    result = run_to_pg_migration(
+        [spec],
+        [],
+        scope=SCOPE_SCHEMA_AND_DATA,
+        strategy=STRATEGY_SKIP,
+        batch_size=10,
+        fetch_batches=fetch,
+        target=target,
+        count_source=lambda _name: len(docs),
+        cancel=threading.Event(),
+        migration_id="to-pg-mongo-docs",
+    )
+    assert result.status == "Completed and verified"
+    assert len(target.batches) == 1
+    assert len(target.batches[0]) == 2
+    first_id, first_doc = target.batches[0][0]
+    assert first_id == "507f1f77bcf86cd799439011"
+    # adapt_value turns dict into JSON text for JSONB
+    assert isinstance(first_doc, str)
+    parsed = json.loads(first_doc)
+    assert parsed["sku"] == "A1"
+    assert parsed["nested"] == {"qty": 2}
+    assert parsed["_id"] == "507f1f77bcf86cd799439011"
+
+    payload = mongo_doc_payload({"_id": FakeObjectId(), "ok": True})
+    assert payload["_id"] == "507f1f77bcf86cd799439011"
+    assert payload["ok"] is True
