@@ -152,6 +152,8 @@ class MigrationView(BaseView):
         self._backup = inspect_backup_file(None)
         self._busy = False
         self._cancel = threading.Event()
+        self._ui_epoch = 0
+        self._job_epochs = threading.local()
         self._started = 0.0
         self._done = 0
         self._total = 0
@@ -172,16 +174,79 @@ class MigrationView(BaseView):
 
     def refresh(self, *, force: bool = False) -> None:
         del force
-        self._load_servers()
-        self._reset_workflow()
-        self._set_progress(0)
-        self.status_label.configure(text="Ready")
-        self.operation_label.configure(text="Operation ID: none")
-        self.counts_label.configure(text=self._count_text())
+        self._restart_migration()
         self.log("Migration page refreshed")
 
     def on_connection_changed(self) -> None:
+        """Disconnect or a new server connection starts the migration steps over."""
+        self._restart_migration()
+
+    def _bind_job(self) -> None:
+        """Remember which connection this worker belongs to."""
+        self._job_epochs.epoch = self._ui_epoch
+
+    def _post_ui(self, callback) -> None:
+        """Run a worker update on the UI thread, unless the connection changed."""
+        epoch = getattr(self._job_epochs, "epoch", self._ui_epoch)
+
+        def run() -> None:
+            if epoch != self._ui_epoch:
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+            except Exception:
+                return
+            callback()
+
+        try:
+            self.after(0, run)
+        except Exception:
+            pass
+
+    def _restart_migration(self) -> None:
+        """Clear tests, plan, and progress so migration starts from the first step."""
+        if not getattr(self, "_ready", False):
+            return
+        self._ui_epoch += 1
+        try:
+            self._cancel.set()
+        except Exception:
+            pass
+        self._cancel = threading.Event()
+        self._busy = False
+        self._close_test_notice()
+        self._dest_manual = False
+        self._target_ssh_server = None
+        self._plan = None
+        self._validated_key = None
+        self._source_test = None
+        self._target_test = None
+        self._operation_id = ""
+        self._done = 0
+        self._total = 0
+        self._counts = outcome_counts([])
+        if hasattr(self, "confirm_plan"):
+            self.confirm_plan.set(False)
+        if hasattr(self, "confirm_replace"):
+            self.confirm_replace.set(False)
+        if hasattr(self, "accept_backup"):
+            self.accept_backup.set(False)
+        self._reset_workflow()
+        self._set_progress(0)
+        if hasattr(self, "time_label"):
+            self.time_label.configure(text="")
+        if hasattr(self, "status_label"):
+            self.status_label.configure(text="Ready")
+        if hasattr(self, "operation_label"):
+            self.operation_label.configure(text="Operation ID: none")
+        if hasattr(self, "counts_label"):
+            self.counts_label.configure(text=self._count_text())
+        if hasattr(self, "results"):
+            self.results.delete("1.0", "end")
         self._load_servers()
+        self._sync_replace_row()
+        self._sync_dump_row()
 
     def _build_ui(self) -> None:
         # Windows 10 dialog chrome — style only; migration workflow unchanged.
@@ -624,7 +689,10 @@ class MigrationView(BaseView):
             self._target_test = None
             self.target_status.configure(text="Target settings changed. Test Target again.")
             self.target_identity_label.configure(text="Target identity is stale until Test Target succeeds again.")
-        if self._validated_key != state.plan_key():
+        # Only drop the plan confirmation after a real preview exists and the
+        # source, target, or options change. A stray focus change was clearing
+        # the checkbox a moment after the user checked it.
+        if self._validated_key is not None and self._validated_key != state.plan_key():
             self._plan = None
             self._validated_key = None
             self.confirm_plan.set(False)
@@ -778,6 +846,7 @@ class MigrationView(BaseView):
                 box.set(label)
 
         def task() -> None:
+            self._bind_job()
             names: list[str] = []
             failed = ""
             try:
@@ -794,16 +863,39 @@ class MigrationView(BaseView):
                         names = list_accessible_databases(kind, connector.execute_query)
             except Exception as exc:
                 failed = "(could not list databases - check the source connection)"
-                self.after(0, lambda text=redact_text(str(exc)): self.log(f"Could not list source databases: {text}"))
-            self.after(0, lambda: finish(names, failed))
+                self._post_ui( lambda text=redact_text(str(exc)): self.log(f"Could not list source databases: {text}"))
+            self._post_ui( lambda: finish(names, failed))
 
         threading.Thread(target=task, daemon=True).start()
 
     def _on_target_server(self, _value=None) -> None:
         if not getattr(self, "_ready", False) or self._syncing:
             return
+        self._align_target_type_to_saved_server()
         self._reset_database_list("target")
         self._apply_target_server()
+
+    def _align_target_type_to_saved_server(self) -> None:
+        """The chosen saved connection decides Migrate to, including other database types."""
+        if self._method("target") != METHOD_SAVED:
+            return
+        server = find_saved_server(self._servers, self.target_server.get())
+        if server is None:
+            return
+        kind = self._server_db_type(server)
+        if not kind or kind == self.target_type.get():
+            return
+        values = list(self.target_type.cget("values") or [])
+        if kind not in values:
+            self.target_type.configure(values=[*values, kind])
+        self._syncing = True
+        try:
+            self.target_type.set(kind)
+        finally:
+            self._syncing = False
+        self._apply_default_port("target")
+        self._sync_mongo_auth_row("target")
+        self._update_pair_help()
 
     def _on_source_db_pick(self, value=None) -> None:
         if is_listed_database_name(str(value or "")):
@@ -887,9 +979,35 @@ class MigrationView(BaseView):
             box.set(preferred if preferred in labels else labels[0])
 
     def _fill_target_servers(self) -> None:
-        wanted = self.target_type.get()
-        servers = servers_for_type(self._servers, wanted)
-        self._set_choices(self.target_server, servers, self._preferred_choice(servers, wanted))
+        """List every saved connection. Migrate to follows the one that is selected."""
+        from backend.services.migration_framework.registry import _norm
+
+        servers = list(self._servers)
+        labels = saved_server_choices(servers) or ["(none)"]
+        current = self.target_server.get() if hasattr(self, "target_server") else ""
+        current_server = find_saved_server(servers, current)
+        wanted = _norm(self.target_type.get())
+        if current_server is not None and self._server_db_type(current_server) == wanted and current in labels:
+            preferred = current
+        else:
+            typed = servers_for_type(servers, wanted)
+            preferred = self._preferred_choice(typed, wanted)
+            typed_labels = [label for label in saved_server_choices(typed) if label != "(none)"]
+            if preferred not in labels:
+                preferred = typed_labels[0] if typed_labels else labels[0]
+        chosen = preferred if preferred in labels else labels[0]
+        self._syncing = True
+        try:
+            self.target_server.configure(values=labels)
+            if self.target_server.get() != chosen:
+                self.target_server.set(chosen)
+        finally:
+            self._syncing = False
+
+    def _server_db_type(self, server) -> str:
+        from backend.services.migration_framework.registry import _norm
+
+        return _norm(str(getattr(server, "db_type", "") or ""))
 
     def _apply_source_server(self) -> None:
         server = self._peek_server("source")
@@ -995,7 +1113,7 @@ class MigrationView(BaseView):
         if side == "source":
             return self._session_source_server(db_type)
         choice = self.target_server.get()
-        return find_saved_server(servers_for_type(self._servers, db_type), choice)
+        return find_saved_server(self._servers, choice)
 
     def _session_source_server(self, db_type: str):
         """Use the connected desktop session as the source. Saved-server names are not shown."""
@@ -1257,19 +1375,39 @@ class MigrationView(BaseView):
             return str(getattr(getattr(connector, "config", None), "database", "") or "")
         return str((rows or [{}])[0].get("database_name") or "")
 
-    def _migration_alert(self, title: str, message: str, *, success: bool = False, height: int = 300) -> None:
+    def _migration_alert(
+        self,
+        title: str,
+        message: str,
+        *,
+        success: bool = False,
+        height: int = 300,
+        info: bool = False,
+    ):
         """Same Connect-style popup used after server connect."""
         try:
             from desktop.overlay import alert
 
-            alert(
+            return alert(
                 self.winfo_toplevel(),
                 self.theme,
                 title=title,
                 message=(message or "").strip() or title,
                 height=height,
                 success=success,
+                info=info,
             )
+        except Exception:
+            return None
+
+    def _close_test_notice(self) -> None:
+        dialog = getattr(self, "_test_notice", None)
+        self._test_notice = None
+        if dialog is None:
+            return
+        try:
+            if dialog.winfo_exists():
+                dialog._on_close()
         except Exception:
             pass
 
@@ -1295,8 +1433,17 @@ class MigrationView(BaseView):
         source_name = self._side_database("source")
         side_database = self._side_database(side)
         status.configure(text=f"Connecting to {server.host}:{int(server.port)} ...")
+        label = "Test Source" if side == "source" else "Test Target"
+        self._close_test_notice()
+        self._test_notice = self._migration_alert(
+            f"Testing the {label}",
+            f"Testing the {label}.\n\nConnecting to {server.host}:{int(server.port)} ...",
+            info=True,
+            height=240,
+        )
 
         def task() -> None:
+            self._bind_job()
             last_error = ""
             for attempt in range(2):
                 try:
@@ -1382,6 +1529,7 @@ class MigrationView(BaseView):
                             current = dest_name if side == "target" else (observed_name or self._side_database(side))
                             self._set_discovered_databases(side, names, current)
                         self._write(text)
+                        self._close_test_notice()
                         if success:
                             self._migration_alert(
                                 f"{side.title()} connected successfully",
@@ -1396,7 +1544,7 @@ class MigrationView(BaseView):
                                 success=False,
                             )
 
-                    self.after(0, show)
+                    self._post_ui( show)
                     return
                 except Exception as exc:
                     last_error = redact_text(str(exc))
@@ -1425,9 +1573,10 @@ class MigrationView(BaseView):
                     self.target_status.configure(text=text)
                     self.target_identity_label.configure(text="Target identity was not verified.")
                 self._write(text)
+                self._close_test_notice()
                 self._migration_alert(f"{side.title()} connection failed", text, success=False, height=320)
 
-            self.after(0, show_error)
+            self._post_ui( show_error)
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -1515,7 +1664,7 @@ class MigrationView(BaseView):
         )
 
         def say(text: str) -> None:
-            self.after(0, lambda: self._write(text))
+            self._post_ui( lambda: self._write(text))
 
         try:
             ssh = {
@@ -1643,6 +1792,7 @@ class MigrationView(BaseView):
         target_kind = self._side_type("target")
 
         def task() -> None:
+            self._bind_job()
             try:
                 scope, strategy, batch, timeout = self._settings()
                 with self._open_pair(target_server_only=True) as (_source_result, source, _target_result, target):
@@ -1857,7 +2007,7 @@ class MigrationView(BaseView):
                     height=360,
                 )
 
-        self.after(0, show)
+        self._post_ui( show)
 
     def _start_reason(self) -> str | None:
         settings_error = None
@@ -1921,6 +2071,7 @@ class MigrationView(BaseView):
         target_kind = self._side_type("target")
 
         def task() -> None:
+            self._bind_job()
             try:
                 result = None
                 with self._open_side("source") as (_source_result, source):
@@ -1956,7 +2107,7 @@ class MigrationView(BaseView):
                 ):
                     self._dump_on_target(target_server, dest, dump_folder, target_kind)
             except Exception as exc:
-                self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+                self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -1990,10 +2141,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             for conn in (source_conn, target_conn):
@@ -2074,10 +2225,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             if mongo_client is not None:
@@ -2131,10 +2282,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             if session is not None:
@@ -2162,10 +2313,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             for conn in (source_conn, target_conn):
@@ -2192,10 +2343,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             if session is not None:
@@ -2223,10 +2374,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             for conn in (source_conn, target_conn):
@@ -2253,10 +2404,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             if session is not None:
@@ -2284,10 +2435,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             for conn in (source_conn, target_conn):
@@ -2336,10 +2487,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             for conn in (source_conn, target_conn):
@@ -2388,10 +2539,10 @@ class MigrationView(BaseView):
                 cancel=self._cancel,
                 on_progress=self._on_progress,
             )
-            self.after(0, lambda: self._show_result(result))
+            self._post_ui( lambda: self._show_result(result))
             return result
         except Exception as exc:
-            self.after(0, lambda: self._show_failure(redact_text(str(exc))))
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
             return None
         finally:
             for conn in (source_conn, target_conn):
@@ -2451,7 +2602,7 @@ class MigrationView(BaseView):
         last = getattr(self, "_last_progress_log", 0.0)
         if not is_rows or now - last >= 30:
             self._last_progress_log = now
-            self.after(0, lambda text=message: self._write(f"Progress: {text}"))
+            self._post_ui( lambda text=message: self._write(f"Progress: {text}"))
 
         def show() -> None:
             if total > 0:
@@ -2459,7 +2610,7 @@ class MigrationView(BaseView):
                 self._set_progress(1.0 if done >= total and not self._busy else min(fraction, 0.95))
             self.status_label.configure(text=message)
 
-        self.after(0, show)
+        self._post_ui( show)
 
     def _tick(self) -> None:
         if not self._busy:
