@@ -238,6 +238,7 @@ def alert(
     height: int = 280,
     success: bool = False,
     disconnect: bool = False,
+    info: bool = False,
 ) -> Modal:
     """Simple OK dialog (white textbox-style popup) for connect/disconnect notices.
 
@@ -261,6 +262,10 @@ def alert(
         title_color = theme.c("success")
         body_ink = theme.c("text_primary")
         tone_btn = "success"
+    elif info:
+        title_color = theme.c("primary")
+        body_ink = theme.c("text_primary")
+        tone_btn = "info"
     else:
         title_color = theme.c("error")
         body_ink = theme.c("text_secondary")
