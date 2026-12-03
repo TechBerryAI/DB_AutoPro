@@ -153,6 +153,7 @@ class RestoreView(BaseView):
             unselected_color=self.theme.c("btn_fill"),
             unselected_hover_color=self.theme.c("btn_hover_fill"),
             text_color=self.theme.c("text_primary"),
+            text_color_disabled=self.theme.c("text_primary"),
             font=self.theme.font(9),
             height=23,
         )
@@ -1653,6 +1654,12 @@ class RestoreView(BaseView):
         self.after(0, lambda: self.status_label.configure(text=message))
 
     def _run_restore(self) -> None:
+        self.progress.set(0.02)
+        self.status_label.configure(
+            text="Starting restore...",
+            text_color=self.theme.c("text_primary"),
+        )
+
         def task():
             try:
                 request = self._build_request()
@@ -1666,6 +1673,12 @@ class RestoreView(BaseView):
             except Exception as exc:
                 def show_error(err: Exception = exc) -> None:
                     self.results.insert("end", f"Error: {err}\n")
+                    timed_out = "timed out" in str(err).lower()
+                    self.status_label.configure(
+                        text="Restore timed out" if timed_out else "Restore failed",
+                        text_color=self.theme.c("error"),
+                    )
+                    self.progress.set(0)
                     from desktop.ssh_host_trust import maybe_offer_host_key_trust
 
                     maybe_offer_host_key_trust(self, err)
