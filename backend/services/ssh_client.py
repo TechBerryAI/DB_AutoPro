@@ -6,6 +6,7 @@ import shlex
 import shutil
 import socket
 import stat
+import threading
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
@@ -962,14 +963,61 @@ def upload_remote_file(ssh: dict[str, Any], local_path: Path, remote_path: str) 
         client.close()
 
 
-def download_remote_directory(ssh: dict[str, Any], remote_path: str, local_path: Path) -> None:
-    """Download a remote directory tree to a local folder via SFTP."""
+def _run_sftp_with_timeout(client: Any, work: Callable[[], None], timeout: float, description: str) -> None:
+    """Run an SFTP transfer and close the session when ``timeout`` seconds elapse."""
+    error: list[BaseException] = []
+    finished = threading.Event()
+
+    def _run() -> None:
+        try:
+            work()
+        except BaseException as exc:
+            error.append(exc)
+        finally:
+            finished.set()
+
+    threading.Thread(target=_run, name="sftp-transfer", daemon=True).start()
+    if finished.wait(timeout):
+        if error:
+            raise error[0]
+        return
+
+    try:
+        client.close()
+    except Exception:
+        pass
+    finished.wait(5)
+    raise TimeoutError(
+        f"Download timed out after {int(timeout)} seconds and was stopped: {description}"
+    )
+
+
+def download_remote_directory(
+    ssh: dict[str, Any],
+    remote_path: str,
+    local_path: Path,
+    timeout: float | None = None,
+) -> None:
+    """Download a remote directory tree to a local folder via SFTP.
+
+    ``timeout`` is the maximum number of seconds for the whole copy. When it
+    elapses the SSH session is closed so the transfer stops.
+    """
     client = _open_ssh_client(ssh)
     try:
-        sftp = client.open_sftp()
-        _sftp_download_tree(sftp, remote_path, local_path)
+        def _copy() -> None:
+            sftp = client.open_sftp()
+            _sftp_download_tree(sftp, remote_path, local_path)
+
+        if timeout is None:
+            _copy()
+        else:
+            _run_sftp_with_timeout(client, _copy, timeout, remote_path)
     finally:
-        client.close()
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 def download_remote_file(
@@ -977,6 +1025,7 @@ def download_remote_file(
     remote_path: str,
     local_path: Path,
     on_progress: Callable[[int, int], None] | None = None,
+    timeout: float | None = None,
 ) -> None:
     """Download a single remote file to the local PC via SFTP.
 
@@ -986,7 +1035,8 @@ def download_remote_file(
     import time
 
     client = _open_ssh_client(ssh)
-    try:
+
+    def _copy() -> None:
         transport = client.get_transport()
         if transport is not None:
             # Enlarge the SSH window so large SFTP transfers stay pipelined.
@@ -1029,8 +1079,17 @@ def download_remote_file(
 
         if on_progress:
             on_progress(transferred, total or transferred)
+
+    try:
+        if timeout is None:
+            _copy()
+        else:
+            _run_sftp_with_timeout(client, _copy, timeout, remote_path)
     finally:
-        client.close()
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 def stream_ssh_stdout_to_file(

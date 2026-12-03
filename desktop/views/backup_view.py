@@ -1034,6 +1034,7 @@ class BackupView(BaseView):
             unselected_color=self.theme.c("btn_fill"),
             unselected_hover_color=self.theme.c("btn_hover_fill"),
             text_color=self.theme.c("text_primary"),
+            text_color_disabled=self.theme.c("text_primary"),
             font=self.theme.font(9),
             height=23,
         )

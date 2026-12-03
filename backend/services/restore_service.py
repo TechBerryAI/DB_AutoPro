@@ -36,6 +36,10 @@ from backend.services.pg_tools import is_pg_custom_dump, resolve_local_pg_tool
 logger = get_logger("services.restore")
 audit = get_audit_logger()
 
+# Remote Linux restore copies the backup onto this PC before mongorestore.
+# Stop that copy after one minute so a huge or unreadable path cannot run on.
+REMOTE_DOWNLOAD_TIMEOUT_SEC = 60
+
 _operations: dict[str, OperationResult] = {}
 
 
@@ -289,32 +293,60 @@ class RestoreService:
         staging = Path(tempfile.mkdtemp(prefix="db_autopro_restore_"))
         name = PurePosixPath(remote_path.rstrip("/")).name or "backup"
 
-        if code_dir == 0:
+        try:
+            if code_dir == 0:
+                local_path = staging / name
+                if progress_callback:
+                    progress_callback(0.12, f"Downloading folder {remote_path}...")
+                download_remote_directory(
+                    ssh,
+                    remote_path.rstrip("/"),
+                    local_path,
+                    timeout=REMOTE_DOWNLOAD_TIMEOUT_SEC,
+                )
+                return local_path
+
+            code_file, _, _ = run_ssh_command(
+                command=f"test -f {quoted}",
+                timeout=30,
+                **_ssh_kwargs(ssh),
+            )
+            if code_file != 0:
+                raise RestoreError(f"Remote backup path not found: {remote_path}")
+
             local_path = staging / name
             if progress_callback:
-                progress_callback(0.12, f"Downloading folder {remote_path}...")
-            download_remote_directory(ssh, remote_path.rstrip("/"), local_path)
+                progress_callback(0.12, f"Downloading file {remote_path}...")
+
+            def on_progress(transferred: int, total: int) -> None:
+                if progress_callback and total > 0:
+                    ratio = min(transferred / total, 1.0)
+                    progress_callback(0.12 + ratio * 0.16, "Downloading backup from remote server...")
+
+            download_remote_file(
+                ssh,
+                remote_path,
+                local_path,
+                on_progress=on_progress,
+                timeout=REMOTE_DOWNLOAD_TIMEOUT_SEC,
+            )
             return local_path
-
-        code_file, _, _ = run_ssh_command(
-            command=f"test -f {quoted}",
-            timeout=30,
-            **_ssh_kwargs(ssh),
-        )
-        if code_file != 0:
-            raise RestoreError(f"Remote backup path not found: {remote_path}")
-
-        local_path = staging / name
-        if progress_callback:
-            progress_callback(0.12, f"Downloading file {remote_path}...")
-
-        def on_progress(transferred: int, total: int) -> None:
-            if progress_callback and total > 0:
-                ratio = min(transferred / total, 1.0)
-                progress_callback(0.12 + ratio * 0.16, "Downloading backup from remote server...")
-
-        download_remote_file(ssh, remote_path, local_path, on_progress=on_progress)
-        return local_path
+        except TimeoutError as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise RestoreError("Restore timed out after 1 minute and was stopped.") from exc
+        except OSError as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            denied = getattr(exc, "errno", None) == 13 or "permission denied" in str(exc).lower()
+            if denied:
+                raise RestoreError(
+                    f"Restore stopped. Permission denied reading {remote_path}."
+                ) from exc
+            raise RestoreError(
+                f"Restore stopped. Could not download {remote_path}: {exc}"
+            ) from exc
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
 
     def _validate_backup_path(self, path: Path) -> None:
         if not path.exists():
