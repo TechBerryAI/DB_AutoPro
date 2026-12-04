@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import tkinter as tk
 from typing import Callable
 
 import customtkinter as ctk
@@ -18,6 +19,31 @@ from desktop.explorer.factory import get_explorer_provider
 from desktop.theme import ThemeManager
 
 _TABS = ("General", "Statistics", "Configuration", "Dependencies", "Permissions")
+
+
+def connection_form_rows(server: SavedServer) -> list[tuple[str, str, bool]]:
+    """Fields typed on the connection form. The third value marks a password."""
+    rows: list[tuple[str, str, bool]] = [
+        ("Connection name", server.name or "—", False),
+        ("Database engine", (server.db_type or "").upper() or "—", False),
+        ("Host", server.host or "—", False),
+        ("Port", str(server.port) if server.port else "—", False),
+        ("DB username", server.username or "—", False),
+        ("DB password", server.password or "", True),
+        ("Db name", server.database or "—", False),
+    ]
+    if (server.db_type or "").lower() == DatabaseType.MONGODB.value:
+        rows.append(("Auth database", server.auth_database or "—", False))
+    if server.ssh_enabled:
+        rows.extend(
+            [
+                ("Linux host", server.ssh_host or server.host or "—", False),
+                ("SSH port", str(server.ssh_port or 22), False),
+                ("Linux username", server.linux_username or "—", False),
+                ("Linux password", server.linux_password or "", True),
+            ]
+        )
+    return rows
 
 
 class PropertiesPanel(ctk.CTkFrame):
@@ -169,11 +195,11 @@ class PropertiesPanel(ctk.CTkFrame):
                 command=lambda k=key: self.on_action(k) if self.on_action else None,
             ).pack(side="left", padx=(0, 8), pady=4)
 
-    def _add_row(self, prop: str, value: str) -> None:
+    def _add_row(self, prop: str, value: str, *, secret: bool = False) -> None:
         assert self._rows_host is not None
         bg = cx(self.theme, "bg_zebra") if self._row_index % 2 else cx(self.theme, "bg_input")
         self._row_index += 1
-        row = ctk.CTkFrame(self._rows_host, fg_color=bg, corner_radius=0, height=24)
+        row = ctk.CTkFrame(self._rows_host, fg_color=bg, corner_radius=0, height=26)
         row.pack(fill="x")
         row.pack_propagate(False)
         row.grid_columnconfigure(0, minsize=168, weight=0)
@@ -185,13 +211,53 @@ class PropertiesPanel(ctk.CTkFrame):
             font=ctk.CTkFont(family="Segoe UI", size=10),
             text_color=cx(self.theme, "text_muted"),
         ).grid(row=0, column=0, sticky="w", padx=(10, 8), pady=2)
-        ctk.CTkLabel(
+        shown = str(value if value not in (None, "") else "—")
+        if secret and shown != "—":
+            shown = "••••••••"
+        value_label = ctk.CTkLabel(
             row,
-            text=str(value if value not in (None, "") else "—"),
+            text=shown,
             anchor="w",
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
             text_color=cx(self.theme, "text_primary"),
-        ).grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=2)
+        )
+        value_label.grid(row=0, column=1, sticky="ew", padx=(0, 4), pady=2)
+        if secret and str(value or "").strip():
+            self._add_eye(row, value_label, str(value), bg)
+
+    def _add_eye(self, row: ctk.CTkFrame, value_label: ctk.CTkLabel, secret: str, bg: str) -> None:
+        """Eye button that shows or hides one saved password."""
+        ink = cx(self.theme, "text_primary")
+        state = {"open": False, "lock": False}
+
+        def paint() -> None:
+            canvas.delete("all")
+            canvas.create_oval(2, 4, 22, 16, outline=ink, width=1.4)
+            canvas.create_oval(9, 7, 15, 13, fill=ink, outline=ink)
+            # A slash means the password is on screen. The next click hides it.
+            if state["open"]:
+                canvas.create_line(3, 17, 21, 3, fill=ink, width=1.6)
+
+        def toggle(_event=None):
+            # Redrawing the icon under the pointer can deliver a second click.
+            # Ignore that extra event so the slashed eye hides the password.
+            if state["lock"]:
+                return "break"
+            state["lock"] = True
+            state["open"] = not state["open"]
+            value_label.configure(text=secret if state["open"] else "••••••••")
+
+            def finish() -> None:
+                paint()
+                state["lock"] = False
+
+            canvas.after(180, finish)
+            return "break"
+
+        canvas = tk.Canvas(row, width=24, height=20, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        canvas.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        paint()
+        canvas.bind("<Button-1>", toggle)
 
     def show_empty(self) -> None:
         self._current = None
@@ -213,7 +279,7 @@ class PropertiesPanel(ctk.CTkFrame):
             self._title.configure(text=f"Properties — {server.name}")
         # Saved-profile fields first so the grid is never blank while metrics load.
         self._render(self._server_props(server, live, self._tab, metrics={}))
-        if live is not None:
+        if live is not None and self._tab == "Statistics":
             threading.Thread(
                 target=self._enrich_server_props,
                 args=(server, live, self._tab),
@@ -267,8 +333,11 @@ class PropertiesPanel(ctk.CTkFrame):
         if not pairs:
             self.clear("No properties available for this object / tab.")
             return
-        for prop, value in pairs:
-            self._add_row(prop, value)
+        for item in pairs:
+            if len(item) == 3:
+                self._add_row(str(item[0]), str(item[1]), secret=bool(item[2]))
+            else:
+                self._add_row(str(item[0]), str(item[1]))
 
     def _server(self, name: str) -> SavedServer | None:
         servers = load_saved_servers(self.owner_username) or load_saved_servers()
@@ -327,49 +396,22 @@ class PropertiesPanel(ctk.CTkFrame):
         *,
         metrics: dict | None = None,
     ) -> list[tuple[str, str]]:
-        if metrics is None:
-            metrics = {}
-            if live is not None:
-                try:
-                    metrics = fetch_database_performance(live) or {}
-                except Exception:
-                    metrics = {}
         if tab == "Statistics":
+            if metrics is None:
+                metrics = {}
+                if live is not None:
+                    try:
+                        metrics = fetch_database_performance(live) or {}
+                    except Exception:
+                        metrics = {}
+            metrics = metrics or {}
             return [
                 ("Connected", "Yes" if live and metrics.get("connected") else "No"),
                 ("Active connections", str(metrics.get("connections") or metrics.get("sessions") or "—")),
                 ("Latency", str(metrics.get("latency") or "—")),
                 ("Slow queries", str(metrics.get("slow_queries") or "—")),
             ]
-        if tab == "Configuration":
-            return [
-                ("SSH tunnel", "Enabled" if server.ssh_enabled else "Disabled"),
-                ("Auth database", server.auth_database or "—"),
-                ("Default database", server.database or "—"),
-                ("SSH host", server.ssh_host or server.host or "—"),
-                ("SSH port", str(server.ssh_port or 22)),
-            ]
-        if live is None:
-            status = "Registered (not connected)"
-            health = "Offline"
-        elif metrics.get("connected"):
-            status = "Connected"
-            health = "Healthy"
-        else:
-            status = "Connecting…" if not metrics else "Session degraded"
-            health = "Unknown"
-        return [
-            ("Name", server.name or "—"),
-            ("Database Engine", (server.db_type or "").upper() or "—"),
-            ("Version", str(metrics.get("version") or "—")),
-            ("Host", server.host or "—"),
-            ("Port", str(server.port) if server.port else "—"),
-            ("Default database", server.database or "—"),
-            ("Connection Status", status),
-            ("Health", health),
-            ("Username", server.username or "(none)"),
-            ("Uptime", str(metrics.get("uptime") or "—")),
-        ]
+        return connection_form_rows(server)
 
     def _database_props(
         self, server: SavedServer, node: TreeNodeData, live: ConnectionResult | None, tab: str

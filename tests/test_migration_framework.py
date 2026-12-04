@@ -49,8 +49,14 @@ def test_only_implemented_pairs_are_registered():
     assert pair_capability("mssql", "mysql").engine == "mssql_to_mysql"
     assert pair_capability("mssql", "oracle").engine == "mssql_to_oracle"
     assert pair_capability("mssql", "mongodb").engine == "mssql_to_mongodb"
-    assert target_types_for("mongodb") == ("postgresql",)
-    assert target_types_for("oracle") == ("postgresql",)
+    assert target_types_for("mongodb") == ("postgresql", "mysql", "mssql", "oracle")
+    assert target_types_for("oracle") == ("postgresql", "mysql", "mssql", "mongodb")
+    assert pair_capability("mongodb", "mysql").engine == "mongodb_to_mysql"
+    assert pair_capability("mongodb", "mssql").engine == "mongodb_to_mssql"
+    assert pair_capability("mongodb", "oracle").engine == "mongodb_to_oracle"
+    assert pair_capability("oracle", "mysql").engine == "oracle_to_mysql"
+    assert pair_capability("oracle", "mssql").engine == "oracle_to_mssql"
+    assert pair_capability("oracle", "mongodb").engine == "oracle_to_mongodb"
     assert TARGET_TYPES == ("postgresql", "mysql", "mssql", "oracle", "mongodb")
 
 
@@ -82,11 +88,13 @@ def test_unsupported_pairs_are_blocked_with_an_explanation():
     assert unsupported_pair_reason("mssql", "mongodb") is None
     mongo = unsupported_pair_reason("mongodb", "mongodb")
     redis = unsupported_pair_reason("redis", "postgresql")
-    oracle = unsupported_pair_reason("oracle", "mssql")
+    same_engine = unsupported_pair_reason("oracle", "oracle")
     assert unsupported_pair_reason("mysql", "postgresql") is None
+    assert unsupported_pair_reason("oracle", "mssql") is None
+    assert unsupported_pair_reason("mongodb", "mysql") is None
     assert mongo and "MongoDB" in mongo and "not treated as a relational" in mongo
     assert redis and "Redis keys are not mapped" in redis
-    assert oracle and "oracle-to-mssql" in oracle
+    assert same_engine and "oracle-to-oracle" in same_engine
     assert unsupported_migration_reason("postgresql", "mysql") is None
     assert unsupported_migration_reason("postgresql", "mssql") is None
     assert unsupported_migration_reason("postgresql", "oracle") is None

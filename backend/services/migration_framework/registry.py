@@ -333,6 +333,108 @@ _PAIRS: dict[tuple[str, str], PairCapability] = {
             "Nested documents are not split into related tables. Indexes and users are not copied.",
         ),
     ),
+    (MONGODB, MYSQL): PairCapability(
+        source=MONGODB,
+        target=MYSQL,
+        schema=True,
+        data=True,
+        type_conversion=True,
+        constraints=True,
+        indexes=False,
+        views=False,
+        programmable_objects=False,
+        verification=True,
+        engine="mongodb_to_mysql",
+        limitations=(
+            "Each collection becomes a MySQL table with _id VARCHAR and doc LONGTEXT.",
+            "Nested documents stay inside doc. Indexes and users are not copied.",
+        ),
+    ),
+    (MONGODB, MSSQL): PairCapability(
+        source=MONGODB,
+        target=MSSQL,
+        schema=True,
+        data=True,
+        type_conversion=True,
+        constraints=True,
+        indexes=False,
+        views=False,
+        programmable_objects=False,
+        verification=True,
+        engine="mongodb_to_mssql",
+        limitations=(
+            "Each collection becomes a dbo table with _id NVARCHAR and doc NVARCHAR(MAX).",
+            "Nested documents stay inside doc. Indexes and users are not copied.",
+        ),
+    ),
+    (MONGODB, ORACLE): PairCapability(
+        source=MONGODB,
+        target=ORACLE,
+        schema=True,
+        data=True,
+        type_conversion=True,
+        constraints=True,
+        indexes=False,
+        views=False,
+        programmable_objects=False,
+        verification=True,
+        engine="mongodb_to_oracle",
+        limitations=(
+            "Each collection becomes a table with _id VARCHAR2 and doc CLOB.",
+            "Nested documents stay inside doc. Indexes and users are not copied.",
+        ),
+    ),
+    (ORACLE, MYSQL): PairCapability(
+        source=ORACLE,
+        target=MYSQL,
+        schema=True,
+        data=True,
+        type_conversion=True,
+        constraints=True,
+        indexes=False,
+        views=False,
+        programmable_objects=False,
+        verification=True,
+        engine="oracle_to_mysql",
+        limitations=(
+            "Tables in the connected Oracle schema only.",
+            "Packages, sequences, views, and unmapped types are not copied.",
+        ),
+    ),
+    (ORACLE, MSSQL): PairCapability(
+        source=ORACLE,
+        target=MSSQL,
+        schema=True,
+        data=True,
+        type_conversion=True,
+        constraints=True,
+        indexes=False,
+        views=False,
+        programmable_objects=False,
+        verification=True,
+        engine="oracle_to_mssql",
+        limitations=(
+            "Tables in the connected Oracle schema only. Tables are created in dbo.",
+            "Packages, sequences, views, and unmapped types are not copied.",
+        ),
+    ),
+    (ORACLE, MONGODB): PairCapability(
+        source=ORACLE,
+        target=MONGODB,
+        schema=True,
+        data=True,
+        type_conversion=True,
+        constraints=False,
+        indexes=False,
+        views=False,
+        programmable_objects=False,
+        verification=True,
+        engine="oracle_to_mongodb",
+        limitations=(
+            "Each Oracle table becomes a MongoDB collection. One document per row.",
+            "Packages, sequences, views, and indexes are not copied.",
+        ),
+    ),
 }
 
 
@@ -379,9 +481,9 @@ def unsupported_pair_reason(source_type: str, target_type: str) -> str | None:
     if source in _KNOWN_TYPES and target in _KNOWN_TYPES:
         return (
             f"{source}-to-{target} migration is not implemented. "
-            "Registered pairs copy PostgreSQL to PostgreSQL, MySQL, SQL Server, Oracle, or MongoDB; MySQL to "
-            "PostgreSQL, SQL Server, Oracle, or MongoDB; SQL Server to PostgreSQL, MySQL, Oracle, or MongoDB; "
-            "and Oracle or MongoDB into PostgreSQL. No schema or data was copied."
+            "Registered pairs copy PostgreSQL, MySQL, and SQL Server to each other and to Oracle or MongoDB; "
+            "Oracle to PostgreSQL, MySQL, SQL Server, or MongoDB; and MongoDB to PostgreSQL, MySQL, "
+            "SQL Server, or Oracle. No schema or data was copied."
         )
     return (
         f"{source}-to-{target} migration is not implemented. "
