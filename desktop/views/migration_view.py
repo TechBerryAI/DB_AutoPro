@@ -52,6 +52,20 @@ from backend.services.mssql_out_migration.precheck import (
 )
 from backend.services.mssql_out_migration.source import make_count_source as make_mssql_count_source
 from backend.services.mssql_out_migration.source import make_fetch_batches as make_mssql_fetch_batches
+from backend.services.oracle_out_migration.precheck import (
+    assess_oracle_to_mongo,
+    assess_oracle_to_mysql,
+    assess_oracle_to_sql,
+    is_oracle_outbound,
+)
+from backend.services.oracle_out_migration.source import make_count_source as make_oracle_count_source
+from backend.services.oracle_out_migration.source import make_fetch_batches as make_oracle_fetch_batches
+from backend.services.mongo_out_migration.precheck import (
+    assess_mongo_to_mysql,
+    assess_mongo_to_sql,
+    document_row,
+    is_mongo_outbound,
+)
 from desktop.connection_store import load_saved_servers
 from desktop.design_system import card, primary_button, secondary_button
 from desktop.win_widgets import win_page_header, win_progress
@@ -1892,6 +1906,91 @@ class MigrationView(BaseView):
                     expected_database=self.target_database.get().strip(),
                 )
                 plan = build_pg_sql_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+        elif is_oracle_outbound(source_kind, target_kind):
+            if target_kind == MONGODB:
+                report = assess_oracle_to_mongo(
+                    source.execute_query,
+                    list_databases=target.list_database_names,
+                    list_collections=lambda database: [item.get("name") for item in target.list_collections(database) if item.get("name")],
+                    get_version=target.get_version,
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_mongo_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+            elif target_kind == MYSQL:
+                report = assess_oracle_to_mysql(
+                    source.execute_query,
+                    target.execute_query,
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    backup=self._backup,
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_mysql_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+            else:
+                report = assess_oracle_to_sql(
+                    source.execute_query,
+                    target.execute_query,
+                    target_kind=target_kind,
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_sql_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+        elif is_mongo_outbound(source_kind, target_kind):
+            collections = [
+                item.get("name")
+                for item in source.list_collections(self._side_database("source"))
+                if item.get("name") and not str(item.get("name")).startswith("system.")
+            ]
+            if target_kind == MYSQL:
+                report = assess_mongo_to_mysql(
+                    target.execute_query,
+                    collections=collections,
+                    source_database=self._side_database("source"),
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    backup=self._backup,
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_mysql_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
+            else:
+                report = assess_mongo_to_sql(
+                    target.execute_query,
+                    target_kind=target_kind,
+                    collections=collections,
+                    source_database=self._side_database("source"),
+                    scope=scope,
+                    selected_tables=self._selected_tables(),
+                    strategy=strategy,
+                    confirm_replace=self.confirm_replace.get(),
+                    accept_unproven_backup=self.accept_backup.get(),
+                    batch_size=batch,
+                    statement_timeout_ms=timeout,
+                    expected_database=self.target_database.get().strip(),
+                )
+                plan = build_pg_sql_plan(report, scope=scope, strategy=strategy, batch_size=batch, statement_timeout_ms=timeout)
         elif target_kind == MYSQL:
             report = assess_pg_mysql(
                 source.execute_query,
@@ -2089,6 +2188,16 @@ class MigrationView(BaseView):
                             result = self._run_mssql_out_mongo_migration(source, target, dest)
                         elif engine == "mssql_to_mysql":
                             result = self._run_mssql_out_mysql_migration(source, target)
+                        elif engine == "oracle_to_mysql":
+                            result = self._run_oracle_out_mysql_migration(source, target)
+                        elif engine == "oracle_to_mssql":
+                            result = self._run_oracle_out_sql_migration(source, target, target_kind)
+                        elif engine == "oracle_to_mongodb":
+                            result = self._run_oracle_out_mongo_migration(source, target, dest)
+                        elif engine in {"mongodb_to_mysql"}:
+                            result = self._run_mongo_out_mysql_migration(source, target)
+                        elif engine in {"mongodb_to_mssql", "mongodb_to_oracle"}:
+                            result = self._run_mongo_out_sql_migration(source, target, target_kind)
                         elif engine == "postgresql_to_mysql":
                             result = self._run_mysql_migration(source, target)
                         elif engine in {"postgresql_to_mssql", "postgresql_to_oracle"}:
@@ -2447,6 +2556,188 @@ class MigrationView(BaseView):
                         conn.close()
                     except Exception:
                         pass
+
+    def _run_oracle_out_sql_migration(self, source, target, target_kind: str) -> None:
+        source_conn = target_conn = None
+        try:
+            source_conn = source.open_connection()
+            target_conn = target.open_connection()
+            session = SqlTargetSession(target_conn, target_kind)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_sql_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=make_oracle_fetch_batches(source_conn),
+                target=session,
+                count_source=make_oracle_count_source(source.execute_query),
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self._post_ui( lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            for conn in (source_conn, target_conn):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    def _run_oracle_out_mysql_migration(self, source, target) -> None:
+        source_conn = target_conn = None
+        try:
+            source_conn = source.open_connection()
+            target_conn = target.open_connection()
+            session = _MysqlSession(target_conn)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_mysql_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=make_oracle_fetch_batches(source_conn),
+                target=session,
+                count_source=make_oracle_count_source(source.execute_query),
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self._post_ui( lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            for conn in (source_conn, target_conn):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    def _run_oracle_out_mongo_migration(self, source, target, database: str) -> None:
+        source_conn = None
+        session = None
+        try:
+            source_conn = source.open_connection()
+            session = MongoTargetSession(target._get_client(), database)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_mongo_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=make_oracle_fetch_batches(source_conn),
+                target=session,
+                count_source=make_oracle_count_source(source.execute_query),
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self._post_ui( lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            if session is not None:
+                session.close()
+            if source_conn is not None:
+                try:
+                    source_conn.close()
+                except Exception:
+                    pass
+
+    def _mongo_out_readers(self, source):
+        mongo_client = source._get_client()
+        mongo_db = mongo_client[self._side_database("source") or source.config.database]
+
+        def fetch_batches(table: str, columns: list[str], batch_size: int, cancel: threading.Event):
+            batch = []
+            for document in mongo_db[table].find():
+                if cancel.is_set():
+                    return
+                batch.append(document_row(document))
+                if len(batch) >= batch_size:
+                    yield batch
+                    batch = []
+            if batch:
+                yield batch
+
+        def count_source(table: str) -> int:
+            return int(mongo_db[table].count_documents({}))
+
+        return mongo_client, fetch_batches, count_source
+
+    def _run_mongo_out_mysql_migration(self, source, target) -> None:
+        target_conn = None
+        mongo_client = None
+        try:
+            target_conn = target.open_connection()
+            session = _MysqlSession(target_conn)
+            mongo_client, fetch_batches, count_source = self._mongo_out_readers(source)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_mysql_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=fetch_batches,
+                target=session,
+                count_source=count_source,
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self._post_ui( lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            if mongo_client is not None:
+                try:
+                    mongo_client.close()
+                except Exception:
+                    pass
+            if target_conn is not None:
+                try:
+                    target_conn.close()
+                except Exception:
+                    pass
+
+    def _run_mongo_out_sql_migration(self, source, target, target_kind: str) -> None:
+        target_conn = None
+        mongo_client = None
+        try:
+            target_conn = target.open_connection()
+            session = SqlTargetSession(target_conn, target_kind)
+            mongo_client, fetch_batches, count_source = self._mongo_out_readers(source)
+            operator = getattr(self.connection, "username", "") or "operator"
+            result = start_pg_sql_migration(
+                self._plan,
+                confirmed=True,
+                operator=operator,
+                fetch_batches=fetch_batches,
+                target=session,
+                count_source=count_source,
+                cancel=self._cancel,
+                on_progress=self._on_progress,
+            )
+            self._post_ui( lambda: self._show_result(result))
+            return result
+        except Exception as exc:
+            self._post_ui( lambda: self._show_failure(redact_text(str(exc))))
+            return None
+        finally:
+            if mongo_client is not None:
+                try:
+                    mongo_client.close()
+                except Exception:
+                    pass
+            if target_conn is not None:
+                try:
+                    target_conn.close()
+                except Exception:
+                    pass
 
     def _run_sql_migration(self, source, target, target_kind: str) -> None:
         source_conn = target_conn = None
