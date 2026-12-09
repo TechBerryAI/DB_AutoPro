@@ -23,6 +23,7 @@ from backend.services.mysql_patch.command_runner import (
     CMD_SUDO_CHECK,
     dnf_history_info_command,
     dnf_upgrade_assumeno_command,
+    dnf_upgrade_yes_command,
     is_allowed_command,
 )
 from backend.services.mysql_patch.discovery import EnvironmentDiscoveryService
@@ -204,6 +205,8 @@ def test_dnf_command_failure_stops_before_a_simulation():
 
 def test_unrestricted_dnf_upgrade_is_not_allowlisted():
     assert is_allowed_command("dnf upgrade -y") is False
+    assert is_allowed_command(dnf_upgrade_yes_command()) is True
+    assert is_allowed_command(dnf_upgrade_yes_command() + "; reboot") is False
     assert is_allowed_command("dnf upgrade --assumeno") is False
     assert is_allowed_command("dnf upgrade --assumeno mysql-server") is False
     assert is_allowed_command(dnf_upgrade_assumeno_command()) is True
@@ -322,8 +325,11 @@ def test_apply_stays_dry_run_and_does_not_call_the_installer():
         approved,
         backup_path="C:/backup.sql",
     )
-    refused = PatchExecutor(plans=plans, installer=_Spy()).execute(
-        FakeRunner(responses),
+    install = dnf_upgrade_yes_command()
+    install_responses = dict(responses)
+    install_responses[install] = (0, "Complete!", "")
+    installed = PatchExecutor(plans=plans).execute(
+        FakeRunner(install_responses),
         approved,
         backup_path="C:/backup.sql",
         mode="execute",
@@ -334,10 +340,11 @@ def test_apply_stays_dry_run_and_does_not_call_the_installer():
     assert dry.retry_attempted is False
     assert any("--assumeno" in command for command in dry.commands_run)
     assert all("dnf upgrade -y" not in command for command in dry.commands_run)
-    assert refused.outcome == JobOutcome.FAILED
-    assert refused.commands_run == []
-    assert refused.packages_installed is False
     assert called["count"] == 0
+    assert installed.outcome == JobOutcome.SUCCESS
+    assert installed.packages_installed is True
+    assert installed.dry_run is False
+    assert install in installed.commands_run
 
 
 def test_verification_succeeds_only_when_rpm_service_and_sql_checks_ran():

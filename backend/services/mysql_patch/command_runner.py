@@ -96,7 +96,15 @@ _SIMULATE = re.compile(
     r"(mysql-server|mysql-server-8\.0|mysql-server-8\.4)="
     r"([0-9][A-Za-z0-9.+:~-]*)$"
 )
+_INSTALL = re.compile(
+    r"^sudo -n apt-get -y --no-install-recommends install "
+    r"(mysql-server|mysql-server-8\.0|mysql-server-8\.4)="
+    r"([0-9][A-Za-z0-9.+:~-]*)$"
+)
 _DNF_SIMULATE = re.compile(re.escape(CMD_DNF_UPGRADE_ASSUMENO))
+_DNF_INSTALL = re.compile(
+    r"^sudo -n dnf upgrade -y mysql8\.4 mysql8\.4-common mysql8\.4-errmsg mysql8\.4-server$"
+)
 _DNF_HISTORY_INFO = re.compile(r"^dnf history info [1-9][0-9]{0,8}$")
 
 
@@ -138,6 +146,37 @@ def dnf_upgrade_assumeno_command() -> str:
     return command
 
 
+def apt_install_command(package: str, version: str) -> str:
+    """Install one allowlisted MySQL server package at the approved version.
+
+    ``sudo -n`` refuses to prompt. The package and version are the only variable
+    parts, and both are checked before the command is returned.
+    """
+    if package not in POLICY_PACKAGES:
+        raise MysqlPatchSafetyError(f"Package is not allowlisted for installation: {package}")
+    if not version or _VERSION.fullmatch(version) is None:
+        raise MysqlPatchSafetyError("Package version is not safe to place in a command")
+    command = f"sudo -n apt-get -y --no-install-recommends install {package}={version}"
+    if _INSTALL.fullmatch(command) is None:
+        raise MysqlPatchSafetyError("Install command failed its own safety check")
+    return command
+
+
+def dnf_upgrade_yes_command() -> str:
+    """Install the fixed CentOS MySQL 8.4 package set. The set cannot be widened."""
+    command = "sudo -n dnf upgrade -y mysql8.4 mysql8.4-common mysql8.4-errmsg mysql8.4-server"
+    if _DNF_INSTALL.fullmatch(command) is None:
+        raise MysqlPatchSafetyError("DNF install command failed its own safety check")
+    return command
+
+
+def is_install_command(command: str) -> bool:
+    """True only for one exact approved install command."""
+    if any(token in command for token in ("\n", "\r", ";", "&&", "|", "`", "$")):
+        return False
+    return _INSTALL.fullmatch(command) is not None or _DNF_INSTALL.fullmatch(command) is not None
+
+
 def apt_simulate_command(package: str, version: str) -> str:
     """Build a no-act install preview for one allowlisted MySQL server package."""
     if package not in POLICY_PACKAGES:
@@ -151,7 +190,9 @@ def apt_simulate_command(package: str, version: str) -> str:
 
 
 def is_allowed_command(command: str) -> bool:
-    """Return True for a fixed read-only command or one exact simulation."""
+    """Return True for a fixed read-only command, one simulation, or one exact install."""
+    if is_install_command(command):
+        return True
     if command in allowed_commands():
         return True
     if any(token in command for token in ("\n", "\r", ";", "&&", "|", "`", "$")):
@@ -240,7 +281,7 @@ class SshCommandRunner:
         if not is_allowed_command(command):
             raise MysqlPatchSafetyError("Remote command is not allowlisted")
         lowered = command.lower()
-        if any(marker in lowered for marker in MUTATING_MARKERS):
+        if not is_install_command(command) and any(marker in lowered for marker in MUTATING_MARKERS):
             raise MysqlPatchSafetyError("Remote command is not read-only")
 
         from backend.services.ssh_client import run_ssh_command

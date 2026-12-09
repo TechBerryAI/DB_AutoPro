@@ -1,6 +1,6 @@
 # MySQL patch management
 
-This page checks whether an Ubuntu server can receive an in-series MySQL package update, shows the exact package changes, and can dry-run an approved plan. This version does not install packages.
+This page checks whether an Ubuntu or CentOS Stream 10 server can receive an in-series MySQL package update, shows the exact package changes, and can install an approved plan.
 
 The older **Patching** page is separate. That page runs a SQL file against a connected database.
 
@@ -19,11 +19,11 @@ The older **Patching** page is separate. That page runs a SQL file against a con
 - A release-series change such as 8.0 to 8.4, or a major change such as 8.x to 9.x.
 - A candidate older than the installed version.
 - A simulation that removes a package or changes a package outside the Ubuntu MySQL set.
-- `apt-get upgrade`, `apt full-upgrade`, and `apt-get install` without `-s`.
+- Any install command other than the one approved package and version. `apt-get upgrade`, `apt full-upgrade`, and a free-typed `apt-get install` are refused.
 - A second patch job for the same server while one is already running.
 - Automatic retry, reboot, downgrade, or backup restore.
 
-Apply Patch runs `apt-get -s` only. The history row stays `dry_run_passed` and `packages_installed` is no.
+Apply Patch rechecks the plan, then installs that one approved package. MySQL commonly restarts. The history row records whether packages were installed and whether verification passed.
 
 ## Before you start
 
@@ -46,9 +46,9 @@ Open **Operations → Patching**, then choose **MySQL Patch Management** in the 
 5. **Review and Approve.** Tick the risk box and enter your name. Approval lasts 30 minutes.
 6. **Apply Patch** stays disabled until the precheck is ready, the preview is accepted, and that approval is recorded.
 
-Apply rechecks the server before the dry-run. If the candidate version, repository URL, or package set changed, the dry-run stops.
+Apply rechecks the server before it installs. If the candidate version, repository URL, or package set changed, the install is not sent.
 
-After the dry-run, verification reads the installed package, the MySQL service, and `dpkg` audit. `SELECT 1` runs only when a database probe is supplied. The desktop page does not supply one, so verification is not marked successful. That is expected while Apply does not install.
+After the install, verification reads the installed package, the MySQL service, and package-manager audit. The page also runs `SELECT 1` with the saved database login. Verification is successful only when the approved version is installed, MySQL is active, and `SELECT 1` succeeds.
 
 ## History and reports
 
@@ -64,7 +64,7 @@ An interrupted, failed, partial, unknown, or verification-failed job for that se
 
 Do not downgrade MySQL or restore a backup from this page. Read the stop reason, the MySQL service state, and `dpkg` audit on the server. Start a new precheck only after the server state is understood.
 
-A timed-out or disconnected dry-run did not send an install. The app does not retry it. You can start a new dry-run after the lock is released.
+A timed-out or disconnected install is not retried. Read the server before starting another precheck.
 
 ## Automated tests
 

@@ -37,6 +37,43 @@ def test_mysql_patch_page_is_in_operations_and_does_not_require_a_db_session():
     assert "mysql_patch" not in CONNECTION_REQUIRED_KEYS
 
 
+def test_patching_page_uses_mysql_management_for_a_mysql_session():
+    import customtkinter as ctk
+
+    from desktop.theme import ThemeManager
+    from desktop.views.mysql_patch_view import MysqlPatchView
+    from desktop.views.patch_view import PatchView, uses_mysql_patch_workflow
+
+    assert uses_mysql_patch_workflow(SimpleNamespace(db_type="mysql")) is True
+    assert uses_mysql_patch_workflow(SimpleNamespace(db_type="MYSQL")) is True
+    assert uses_mysql_patch_workflow(SimpleNamespace(db_type="oracle")) is False
+    assert uses_mysql_patch_workflow(None) is False
+
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        page = PatchView(
+            root,
+            ThemeManager.classic_light(),
+            connection=SimpleNamespace(db_type="mysql"),
+        )
+        root.update()
+        assert isinstance(page._mysql_page, MysqlPatchView)
+        assert page._postgres_page is None
+        labels = {
+            page._mysql_page.precheck_button: "Run Prechecks",
+            page._mysql_page.refresh_button: "Refresh Patch Information",
+            page._mysql_page.plan_button: "Generate Patch Plan",
+            page._mysql_page.approve_button: "Review and Approve",
+            page._mysql_page.apply_button: "Apply Patch",
+        }
+        for button, label in labels.items():
+            assert button.cget("text") == label
+            assert int(button.cget("width")) >= 110
+    finally:
+        root.destroy()
+
+
 def test_mysql_patch_menu_is_only_for_a_connected_mysql_server():
     mysql = SimpleNamespace(db_type=SimpleNamespace(value="mysql"))
     postgres = SimpleNamespace(db_type=SimpleNamespace(value="postgresql"))

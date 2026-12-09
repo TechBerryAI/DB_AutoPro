@@ -70,7 +70,7 @@ def test_enrich_ssh_from_saved_fills_missing_linux_login(monkeypatch):
     assert _has_linux_ssh_credentials(enriched) is True
 
 
-def test_direct_pg_hba_failure_retries_through_ssh(monkeypatch):
+def test_unchecked_ssh_stays_on_the_database_port(monkeypatch):
     from desktop import connection as connection_mod
 
     class _Tunnel:
@@ -111,10 +111,10 @@ def test_direct_pg_hba_failure_retries_through_ssh(monkeypatch):
 
     conn = _pg(ssh_enabled=False)
     ok, message = run_connection_test(conn)
-    assert ok is True
-    assert conn.ssh_enabled is True
-    assert state["n"] >= 2
-    assert "automatically" in message.lower() or "via SSH" in message
+    assert ok is False
+    assert conn.ssh_enabled is False
+    assert state["n"] == 1
+    assert "via ssh" not in message.lower()
 
 
 def test_ssh_fallback_skipped_when_no_linux_credentials(monkeypatch):
