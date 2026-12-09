@@ -114,11 +114,21 @@ def run_pg_mongo_migration(
             outcomes,
             migration_id,
         )
-    status = "Completed with warnings" if any(item.action in {"skipped", "dropped"} for item in outcomes) else "Completed and verified"
-    summary = f"MongoDB document counts match the {source_label} source." if status == "Completed and verified" else "The MongoDB migration finished with collections skipped or replaced."
+    replaced = any(item.action == "dropped" for item in outcomes)
+    status = "Completed with warnings" if any(item.action == "skipped" for item in outcomes) else "Completed and verified"
+    if status == "Completed and verified" and replaced:
+        summary = f"Existing collections were replaced. MongoDB document counts match the {source_label} source."
+    elif status == "Completed and verified":
+        summary = f"MongoDB document counts match the {source_label} source."
+    else:
+        summary = "The MongoDB migration finished with collections skipped. Existing collections were left unchanged."
     if scope == SCOPE_SCHEMA and status == "Completed and verified":
-        summary = "MongoDB collections were created. No documents were copied."
-    elif status == "Completed and verified" and copied:
+        summary = (
+            "Existing MongoDB collections were replaced. No documents were copied."
+            if replaced
+            else "MongoDB collections were created. No documents were copied."
+        )
+    elif status == "Completed and verified" and copied and not replaced:
         summary = (
             f"MongoDB document counts match the {source_label} source. "
             f"Wrote {len(copied)} collection(s)."

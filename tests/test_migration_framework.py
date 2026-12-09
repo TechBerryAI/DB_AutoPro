@@ -145,6 +145,18 @@ def test_list_accessible_databases_skips_system_catalogs():
     assert list_accessible_databases("postgresql", broken) == []
 
 
+def test_oracle_database_list_is_containers_not_the_schema():
+    def query(sql: str):
+        if "CURRENT_SCHEMA" in sql:
+            return [{"name": "BANKING"}]
+        if "v$containers" in sql:
+            return [{"name": "CDB$ROOT"}, {"name": "PDB$SEED"}, {"name": "BANKDB"}]
+        raise AssertionError(sql)
+
+    assert list_accessible_databases("oracle", query) == ["CDB$ROOT", "PDB$SEED", "BANKDB"]
+    assert "BANKING" not in list_accessible_databases("oracle", query)
+
+
 def test_postgresql_connector_falls_back_to_disable_not_require_when_prefer_fails(monkeypatch):
     import types
 

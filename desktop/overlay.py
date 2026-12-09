@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Callable
 
 import customtkinter as ctk
+import tkinter as tk
 
 from desktop.design_system import danger_button, ghost_button, primary_button, role_font, secondary_button
 from desktop.theme import ThemeManager
@@ -42,6 +43,9 @@ class Modal(ctk.CTkToplevel):
         width: int = 440,
         height: int = 220,
     ) -> None:
+        # Recorded before CTkToplevel.__init__, which schedules title-bar callbacks.
+        self._after_ids: list[str] = []
+        self._closing = False
         super().__init__(master)
         theme = _dialog_theme(theme)
         self.theme = theme
@@ -51,7 +55,7 @@ class Modal(ctk.CTkToplevel):
         schedule_window_icon(self)
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.bind("<Escape>", lambda _e: self._on_close())
+        self.bind("<Escape>", lambda _e=None: self._on_close())
         _center(self, width, height)
         self.grid_columnconfigure(0, weight=1)
         self.body = ctk.CTkFrame(self, fg_color=theme.c("bg_dialog"), corner_radius=0)
@@ -59,19 +63,66 @@ class Modal(ctk.CTkToplevel):
         self.body.grid_columnconfigure(0, weight=1)
         self.after(10, self._focus)
 
+    def after(self, ms, func=None, *args):
+        """Keep title-bar and focus callbacks from running after the dialog is closed."""
+        if func is None:
+            return super().after(ms)
+
+        def wrapped(*call_args, **call_kwargs):
+            try:
+                if self._closing or not self.winfo_exists():
+                    return None
+            except tk.TclError:
+                return None
+            try:
+                return func(*call_args, **call_kwargs)
+            except tk.TclError:
+                return None
+
+        job = super().after(ms, wrapped, *args)
+        self._after_ids.append(job)
+        return job
+
+    def _cancel_afters(self) -> None:
+        for job in list(self._after_ids):
+            try:
+                super().after_cancel(job)
+            except tk.TclError:
+                pass
+        self._after_ids.clear()
+
     def _focus(self) -> None:
+        if self._closing:
+            return
         try:
+            if not self.winfo_exists():
+                return
             self.grab_set()
             self.focus_force()
+        except tk.TclError:
+            pass
         except Exception:
             pass
 
     def _on_close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._cancel_afters()
         try:
             self.grab_release()
+        except tk.TclError:
+            pass
         except Exception:
             pass
-        self.destroy()
+        try:
+            if self.winfo_exists():
+                super().destroy()
+        except tk.TclError:
+            pass
+
+    def destroy(self) -> None:
+        self._on_close()
 
 
 def confirm(
@@ -121,8 +172,8 @@ def confirm(
         if on_cancel:
             on_cancel()
     dialog.protocol("WM_DELETE_WINDOW", _reject)
-    dialog.bind("<Escape>", lambda _e: _reject())
-    dialog.bind("<Return>", lambda _e: _accept())
+    dialog.bind("<Escape>", lambda _e=None: _reject())
+    dialog.bind("<Return>", lambda _e=None: _accept())
 
     actions = ctk.CTkFrame(dialog.body, fg_color="transparent")
     actions.grid(row=2, column=0, columnspan=2, sticky="e")
@@ -301,8 +352,8 @@ def alert(
         dialog._on_close()
 
     dialog.protocol("WM_DELETE_WINDOW", _close)
-    dialog.bind("<Escape>", lambda _e: _close())
-    dialog.bind("<Return>", lambda _e: _close())
+    dialog.bind("<Escape>", lambda _e=None: _close())
+    dialog.bind("<Return>", lambda _e=None: _close())
 
     actions = ctk.CTkFrame(dialog.body, fg_color="transparent")
     actions.grid(row=2, column=0, sticky="e")

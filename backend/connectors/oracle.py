@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from backend.connectors.base import BaseConnector
@@ -96,7 +97,7 @@ class OracleConnector(BaseConnector):
             last_error: Exception | None = None
             for _label, dsn in self._dsn_candidates(oracledb):
                 try:
-                    return oracledb.connect(
+                    conn = oracledb.connect(
                         user=self.config.username,
                         password=self.config.password,
                         dsn=dsn,
@@ -105,9 +106,15 @@ class OracleConnector(BaseConnector):
                 except Exception as exc:
                     last_error = exc
                     low = str(exc).lower()
-                    # Auth / privilege errors should not fall through to SID retry.
                     if "ora-01017" in low or "ora-28000" in low or "ora-01031" in low:
                         raise
+                    continue
+                try:
+                    self._enter_container(conn)
+                    return conn
+                except Exception:
+                    conn.close()
+                    raise
             assert last_error is not None
             raise last_error
         except ImportError as exc:
@@ -123,6 +130,31 @@ class OracleConnector(BaseConnector):
                     self.config.port,
                 )
             ) from exc
+
+    def _enter_container(self, conn: Any) -> None:
+        """Switch into a container after the listener service has already connected.
+
+        CDB$ROOT and PDB$SEED are not listener service names. The DSN stays on
+        the registered service (BANKDB); this session then enters the container
+        the user picked.
+        """
+        container = str((self.config.extra_options or {}).get("oracle_container") or "").strip()
+        if not container:
+            return
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_$#]*", container):
+            raise ConnectorError(f"Oracle container name '{container}' is not valid.")
+        cursor = conn.cursor()
+        try:
+            cursor.execute(f"ALTER SESSION SET CONTAINER = {container}")
+        except Exception as exc:
+            raise ConnectorError(
+                f"Could not open Oracle container {container}. "
+                f"The listener stays on service {self.config.database or '(unset)'}. "
+                "Choose the PDB service (for example BANKDB), or connect with a common "
+                f"user that can switch containers. {exc}"
+            ) from exc
+        finally:
+            cursor.close()
 
     def test_connection(self) -> bool:
         conn = self._connect()

@@ -346,7 +346,7 @@ def test_confirmed_replace_recreates_the_target_table():
     )
     assert any(sql.startswith("DROP TABLE") for sql in statements)
     assert any(sql.startswith("CREATE TABLE") for sql in statements)
-    assert result.status == "Completed with warnings"
+    assert result.status == "Completed and verified"
 
 
 def test_fail_on_conflict_blocks_before_execution():
@@ -469,7 +469,8 @@ def test_partial_and_replace_audits_include_recovery(monkeypatch):
     replaced = audit.rows[-1][4]
     assert replaced["replace_confirmed"] is True
     assert replaced["backup_proven"] is False
-    assert "recovered from a backup" in replaced["recovery"]
+    assert replaced["status"] == "Completed and verified"
+    assert "Matching row counts are not a restore test." in replaced["recovery"]
     statement = build_create_table("orders", [{"column_name": "tags", "data_type": "ARRAY", "udt_name": "_text"}])
     assert statement is None
 
@@ -497,6 +498,46 @@ def test_source_type_list_is_only_the_connected_engine():
     assert session_source_types(_Live("mongodb")) == ("mongodb",)
     assert "mysql" not in session_source_types(_Live("postgresql"))
     assert "postgresql" not in session_source_types(_Live("mysql"))
+
+
+def test_current_session_database_list_is_only_the_connected_database():
+    from desktop.pg_migration_flow import session_database_choices
+
+    class _Live:
+        def __init__(self, database):
+            self.database = database
+
+    assert session_database_choices(_Live("postgres")) == ["postgres"]
+    assert session_database_choices(_Live("admin")) == ["admin"]
+    assert session_database_choices(_Live("")) == []
+    assert session_database_choices(None) == []
+    assert "amazon_db" not in session_database_choices(_Live("postgres"))
+    assert "mysql" not in session_database_choices(_Live("postgres"))
+
+
+def test_oracle_current_session_lists_the_databases_page_containers():
+    from desktop.pg_migration_flow import session_database_choices
+    from backend.services.migration_framework.discovery import (
+        oracle_container_names,
+        oracle_listener_service,
+    )
+
+    class _Live:
+        def __init__(self, database, db_type="oracle"):
+            self.database = database
+            self.db_type = db_type
+
+    choices = session_database_choices(_Live("BANKDB"))
+    assert choices == ["CDB$ROOT", "PDB$SEED", "BANKDB"]
+    assert "BANKING" not in choices
+    assert "amazon_db" not in choices
+    assert session_database_choices(_Live("postgres", "postgresql")) == ["postgres"]
+
+    listed = oracle_container_names(["BANKDB", "PDB$SEED", "ORCLPDB1"], "BANKDB")
+    assert listed == ["CDB$ROOT", "PDB$SEED", "BANKDB", "ORCLPDB1"]
+    assert oracle_listener_service("BANKDB", "BANKDB") == ("BANKDB", None)
+    assert oracle_listener_service("CDB$ROOT", "BANKDB") == ("BANKDB", "CDB$ROOT")
+    assert oracle_listener_service("PDB$SEED", "BANKDB") == ("BANKDB", "PDB$SEED")
 
 
 def test_source_and_target_selection_are_independent():

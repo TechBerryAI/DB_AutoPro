@@ -26,7 +26,7 @@ class TableSpec:
     conversions: list[str] = field(default_factory=list)
 
 
-def create_table_sql(kind: str, table: TableSpec) -> str:
+def create_table_sql(kind: str, table: TableSpec, *, compressed: bool = False, securefile: bool = True) -> str:
     kind = _norm(kind)
     parts: list[str] = []
     for column in table.columns:
@@ -39,7 +39,27 @@ def create_table_sql(kind: str, table: TableSpec) -> str:
             parts.append(f"{quote_ident(kind, column.name)} {column.target_type} {null_sql}")
     if table.primary_key:
         parts.append("PRIMARY KEY (" + ", ".join(quote_ident(kind, name) for name in table.primary_key) + ")")
-    return f"CREATE TABLE {quote_ident(kind, table.name)} (" + ", ".join(parts) + ")"
+    statement = f"CREATE TABLE {quote_ident(kind, table.name)} (" + ", ".join(parts) + ")"
+    if kind != MSSQL and securefile:
+        statement += _oracle_lob_clause(table, compressed=compressed)
+    return statement
+
+
+def _oracle_lob_clause(table: TableSpec, *, compressed: bool) -> str:
+    """Store Oracle LOBs as SECUREFILE so a full tablespace can use a smaller extent.
+
+    COMPRESS is only requested after ORA-01691. It needs the Advanced Compression option.
+    """
+    lobs = [column.name for column in table.columns if column.target_type.upper() in {"CLOB", "NCLOB", "BLOB"}]
+    if not lobs:
+        return ""
+    options = "CHUNK 8192 ENABLE STORAGE IN ROW"
+    if compressed:
+        options += " COMPRESS MEDIUM"
+    return "".join(
+        f" LOB ({quote_ident('oracle', name)}) STORE AS SECUREFILE ({options})"
+        for name in lobs
+    )
 
 
 def insert_sql(kind: str, table: TableSpec) -> str:

@@ -323,7 +323,7 @@ def test_live_replace_requires_explicit_confirmation(databases):
         tables=["migration_existing"],
         confirm_replace=True,
     )
-    assert replaced.status == "Completed with warnings"
+    assert replaced.status == "Completed and verified"
     with target.cursor() as cursor:
         cursor.execute("SELECT note FROM public.migration_existing")
         assert cursor.fetchone()[0] == "source"

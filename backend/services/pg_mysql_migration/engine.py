@@ -224,14 +224,22 @@ def run_pg_mysql_migration(
             outcomes,
             migration_id,
         )
-    status = "Completed with warnings" if any(item.action in {"skipped", "dropped"} for item in outcomes) else "Completed and verified"
-    summary = (
-        f"MySQL row counts match the {source_label} source."
-        if status == "Completed and verified"
-        else "The MySQL migration finished with tables skipped or replaced."
-    )
+    replaced = any(item.action == "dropped" for item in outcomes)
+    # Skip leaves the existing table unchanged, so that is a warning.
+    # A confirmed replace that copied the rows is the outcome the user asked for.
+    status = "Completed with warnings" if any(item.action == "skipped" for item in outcomes) else "Completed and verified"
+    if status == "Completed and verified" and replaced:
+        summary = f"Existing tables were replaced. MySQL row counts match the {source_label} source."
+    elif status == "Completed and verified":
+        summary = f"MySQL row counts match the {source_label} source."
+    else:
+        summary = "The MySQL migration finished with tables skipped. Existing tables were left unchanged."
     if scope == SCOPE_SCHEMA and status == "Completed and verified":
-        summary = "MySQL tables were created. No rows were copied."
+        summary = (
+            "Existing MySQL tables were replaced. No rows were copied."
+            if replaced
+            else "MySQL tables were created. No rows were copied."
+        )
     return _finish(status, summary, outcomes, migration_id)
 
 
