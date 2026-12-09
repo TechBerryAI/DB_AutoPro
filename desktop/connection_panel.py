@@ -43,8 +43,6 @@ WIN_FONT_SMALL = ("Segoe UI", 10)
 # Control Panel home icons (engine + category applets).
 CP_CATEGORIES: list[tuple[str, str, str, str]] = [
     # key, title, subtitle, color
-    ("Connection", "Connection details", "Host, port, username and database", "#0078D7"),
-    ("SSH", "Linux SSH access", "Tunnel through a Linux server", "#107C10"),
     ("Saved", "Saved connections", "Open or delete saved profiles", "#8764B8"),
     ("Tools", "Tools and Help", "Test connection and button guide", "#C239B3"),
 ]
@@ -293,10 +291,10 @@ class ConnectionPanel(ctk.CTkFrame):
             command=command,
         )
 
-    def _group_box(self, parent, title: str) -> ctk.CTkFrame:
+    def _group_box(self, parent, title: str, *, expand: bool = True) -> ctk.CTkFrame:
         """Windows-style group box (single thin border + title caption)."""
         wrap = ctk.CTkFrame(parent, fg_color=WIN_CONTENT, corner_radius=0)
-        wrap.pack(fill="both", expand=True, padx=12, pady=(12, 8))
+        wrap.pack(fill="x" if not expand else "both", expand=expand, padx=12, pady=(12, 8))
 
         # Caption sits on the top border like a classic Win32 LabelFrame.
         caption = ctk.CTkLabel(
@@ -336,13 +334,14 @@ class ConnectionPanel(ctk.CTkFrame):
         # Title (like "All Control Panel Items")
         title = ctk.CTkFrame(main, fg_color=WIN_BG, corner_radius=0, height=30)
         title.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 0))
-        ctk.CTkLabel(
+        self._page_title = ctk.CTkLabel(
             title,
             text="All Control Panel Items",
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=WIN_TEXT,
             anchor="w",
-        ).pack(side="left")
+        )
+        self._page_title.pack(side="left")
         ctk.CTkLabel(
             title,
             text="Server Configuration",
@@ -425,8 +424,19 @@ class ConnectionPanel(ctk.CTkFrame):
         self._cp_tiles: dict[str, ctk.CTkFrame] = {}
 
         self._build_general_tab(self._tab_pages["General"])
-        self._build_details_card(self._tab_pages["Connection"])
-        self._build_linux_access_card(self._tab_pages["SSH"])
+        connection_page = self._tab_pages["Connection"]
+        connection_page.grid_rowconfigure(0, weight=1)
+        connection_page.grid_columnconfigure(0, weight=1)
+        connection_scroll = themed_scrollable_frame(connection_page, self.theme)
+        connection_scroll.grid(row=0, column=0, sticky="nsew")
+        try:
+            connection_scroll.configure(fg_color=WIN_CONTENT, corner_radius=0)
+        except Exception:
+            pass
+        # Every engine opens this same page: Linux SSH first, then database details.
+        self._build_linux_access_card(connection_scroll)
+        self._build_details_card(connection_scroll)
+        self._build_ssh_pointer(self._tab_pages["SSH"])
         self._build_saved_tab(self._tab_pages["Saved"])
         self._build_tools_tab(self._tab_pages["Tools"])
 
@@ -649,19 +659,39 @@ class ConnectionPanel(ctk.CTkFrame):
             self._refresh_saved_list()
         if name == "General":
             self._apply_db_type_tiles(DatabaseType(self._db_type_var.get()))
+            status = getattr(self, "status_label", None)
+            if status is not None and "enter the credentials" in status.cget("text"):
+                self._set_status("Select a database engine to open its connection form.", "info")
 
     def _update_breadcrumb(self, name: str) -> None:
         label = getattr(self, "_breadcrumb", None)
         if label is None:
             return
-        path = {
-            "General": "Control Panel › Server Configuration",
-            "Connection": "Control Panel › Server Configuration › Connection details",
-            "SSH": "Control Panel › Server Configuration › Linux SSH access",
-            "Saved": "Control Panel › Server Configuration › Saved connections",
-            "Tools": "Control Panel › Server Configuration › Tools and Help",
-        }.get(name, "Control Panel › Server Configuration")
+        if name == "Connection":
+            engine = "PostgreSQL"
+            try:
+                engine = DB_ICON_META[DatabaseType(self._db_type_var.get())]["label"]
+            except Exception:
+                pass
+            path = f"Control Panel › Server Configuration › {engine} Connection Details"
+            heading = f"{engine} Connection Details"
+        else:
+            path = {
+                "General": "Control Panel › Server Configuration",
+                "SSH": "Control Panel › Server Configuration › Linux SSH access",
+                "Saved": "Control Panel › Server Configuration › Saved connections",
+                "Tools": "Control Panel › Server Configuration › Tools and Help",
+            }.get(name, "Control Panel › Server Configuration")
+            heading = {
+                "General": "All Control Panel Items",
+                "SSH": "Linux SSH access",
+                "Saved": "Saved connections",
+                "Tools": "Tools and Help",
+            }.get(name, "All Control Panel Items")
         label.configure(text=path)
+        title = getattr(self, "_page_title", None)
+        if title is not None:
+            title.configure(text=heading)
 
     def _update_nav_buttons(self) -> None:
         back = getattr(self, "_back_btn", None)
@@ -828,7 +858,7 @@ class ConnectionPanel(ctk.CTkFrame):
         ).pack(anchor="w")
         ctk.CTkLabel(
             header,
-            text="Select a database engine, then open Connection details to configure the server.",
+            text="Select a database engine to open its connection form.",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=WIN_MUTED,
             anchor="w",
@@ -931,7 +961,7 @@ class ConnectionPanel(ctk.CTkFrame):
         self.password_toggle_btn.configure(text="Hide" if self._password_visible else "Show")
 
     def _build_details_card(self, parent: ctk.CTkFrame) -> None:
-        body = self._group_box(parent, "Connection details")
+        body = self._group_box(parent, "Connection details", expand=False)
         body.grid_columnconfigure(1, weight=1)
 
         self._labeled_field(body, "Connection name", row=0)
@@ -1077,8 +1107,25 @@ class ConnectionPanel(ctk.CTkFrame):
         self.hint_label.grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.after_idle(self._style_inputs)
 
-    def _build_linux_access_card(self, parent: ctk.CTkFrame) -> None:
+    def _build_ssh_pointer(self, parent: ctk.CTkFrame) -> None:
         body = self._group_box(parent, "Linux server access (SSH)")
+        ctk.CTkLabel(
+            body,
+            text="Linux SSH connection and Connection details are on the same page for every engine.",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=WIN_TEXT,
+            justify="left",
+            anchor="w",
+        ).pack(anchor="w", fill="x")
+        self._win_button(
+            body,
+            text="Open Connection details",
+            command=lambda: self._show_tab("Connection"),
+            width=180,
+        ).pack(anchor="w", pady=(12, 0))
+
+    def _build_linux_access_card(self, parent: ctk.CTkFrame) -> None:
+        body = self._group_box(parent, "Linux SSH connection", expand=False)
         body.grid_columnconfigure(0, weight=1)
 
         self.ssh_enabled_var = ctk.BooleanVar(value=False)
@@ -1110,7 +1157,7 @@ class ConnectionPanel(ctk.CTkFrame):
             fg_color=WIN_CONTENT,
             text_color=WIN_TEXT,
             font=ctk.CTkFont(family="Segoe UI", size=11),
-            placeholder_text="Same as database host if left blank",
+            placeholder_text="e.g. 192.168.1.50",
         )
         self.ssh_host_entry.grid(row=0, column=1, sticky="ew", padx=(12, 0), pady=4)
 
@@ -1270,8 +1317,8 @@ class ConnectionPanel(ctk.CTkFrame):
                 "Cancel — Disconnect the active session, or clear a new form.\n"
                 "Apply — Save the current connection profile.\n"
                 "Help — Test the connection without opening a session.\n\n"
-                "Use General to pick the database engine, Connection for host and "
-                "credentials, SSH for a Linux tunnel, and Saved to open a profile."
+                "Use General to pick the database engine. The connection form has the "
+                "database fields and the Linux SSH fields. Saved opens a profile."
             ),
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=WIN_TEXT,
@@ -1290,15 +1337,18 @@ class ConnectionPanel(ctk.CTkFrame):
         )
 
     def _sync_ssh_fields(self) -> None:
-        """Show SSH fields only when the tunnel checkbox is checked."""
-        enabled = bool(self.ssh_enabled_var.get())
+        """Show Linux host, port, and password only after the SSH tunnel box is checked."""
         if not hasattr(self, "_ssh_fields_frame"):
             return
+        enabled = bool(self.ssh_enabled_var.get())
         if enabled:
             if not self._ssh_fields_frame.winfo_manager():
                 self._ssh_fields_frame.grid(row=1, column=0, sticky="ew")
             for widget in self._ssh_fields:
-                widget.configure(state="normal")
+                try:
+                    widget.configure(state="normal")
+                except Exception:
+                    pass
         else:
             self._ssh_fields_frame.grid_remove()
             for widget in self._ssh_fields:

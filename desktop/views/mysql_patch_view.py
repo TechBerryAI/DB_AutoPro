@@ -89,7 +89,7 @@ class MysqlPatchView(BaseView):
             scroll,
             self.theme,
             "MySQL Patch Management",
-            subtitle="Ubuntu APT or CentOS Stream 10 DNF. Apply runs a dry-run and does not install packages.",
+            subtitle="Ubuntu APT or CentOS Stream 10 DNF. Apply installs the approved MySQL package. MySQL may restart.",
             pady=(0, 12),
         )
 
@@ -106,23 +106,25 @@ class MysqlPatchView(BaseView):
         self.backup_path = ctk.CTkEntry(path_row, placeholder_text="Readable backup used for the precheck")
         self.backup_path.grid(row=0, column=0, sticky="ew")
         self.backup_path.bind("<KeyRelease>", self._on_backup_typed)
-        secondary_button(path_row, self.theme, text="Browse", command=self._browse_backup, width=90).grid(
-            row=0, column=1, padx=(8, 0)
+        browse_row = ctk.CTkFrame(path_row, fg_color="transparent")
+        browse_row.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        secondary_button(browse_row, self.theme, text="Browse", command=self._browse_backup, width=75).pack(
+            side="left"
         )
         secondary_button(
-            path_row,
+            browse_row,
             self.theme,
             text="Browse Remote Backups",
             command=self._browse_remote_backups,
-            width=170,
-        ).grid(row=0, column=2, padx=(8, 0))
+            width=180,
+        ).pack(side="left", padx=(8, 0))
         self.backup_origin_label = ctk.CTkLabel(
             path_row,
             text="No backup selected",
             anchor="w",
             text_color=self.theme.c("text_secondary"),
         )
-        self.backup_origin_label.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        self.backup_origin_label.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         self.detected = ctk.CTkLabel(
             form,
             text="OS, package manager, MySQL version, and repository appear after prechecks.",
@@ -132,28 +134,46 @@ class MysqlPatchView(BaseView):
         )
         self.detected.grid(row=2, column=0, columnspan=2, padx=16, pady=(0, 8), sticky="ew")
         actions = ctk.CTkFrame(form, fg_color="transparent")
-        actions.grid(row=3, column=0, columnspan=2, padx=16, pady=(0, 16), sticky="w")
-        self.precheck_button = primary_button(actions, self.theme, text="Run Prechecks", command=self._start_precheck)
+        actions.grid(row=3, column=0, columnspan=2, padx=16, pady=(0, 8), sticky="w")
+        self.precheck_button = primary_button(
+            actions, self.theme, text="Run Prechecks", command=self._start_precheck, width=130
+        )
         self.precheck_button.pack(side="left")
         self.refresh_button = secondary_button(
-            actions, self.theme, text="Refresh Patch Information", command=self._start_preview
+            actions,
+            self.theme,
+            text="Refresh Patch Information",
+            command=self._start_preview,
+            width=210,
         )
         self.refresh_button.pack(side="left", padx=(8, 0))
+        plan_actions = ctk.CTkFrame(form, fg_color="transparent")
+        plan_actions.grid(row=4, column=0, columnspan=2, padx=16, pady=(0, 16), sticky="w")
+        self.plan_button = secondary_button(
+            plan_actions, self.theme, text="Generate Patch Plan", command=self._create_plan, width=160
+        )
+        self.plan_button.pack(side="left")
+        self.approve_button = secondary_button(
+            plan_actions, self.theme, text="Review and Approve", command=self._open_approval, width=160
+        )
+        self.approve_button.pack(side="left", padx=(8, 0))
+        self.apply_button = primary_button(
+            plan_actions, self.theme, text="Apply Patch", command=self._start_apply, width=110
+        )
+        self.apply_button.pack(side="left", padx=(8, 0))
+        for button in (
+            self.precheck_button,
+            self.refresh_button,
+            self.plan_button,
+            self.approve_button,
+            self.apply_button,
+        ):
+            button.configure(height=28, text_color_disabled="#333333")
 
         self.precheck_box = self._section(scroll, "Precheck results")
         self.version_label = self._section_label(scroll, "Current and candidate versions")
         self.preview_box = self._section(scroll, "Package change preview")
         self.risk_label = self._section_label(scroll, "Backup readiness and downtime")
-        plan_actions = ctk.CTkFrame(scroll, fg_color="transparent")
-        plan_actions.pack(fill="x", pady=(0, 12))
-        self.plan_button = secondary_button(plan_actions, self.theme, text="Generate Patch Plan", command=self._create_plan)
-        self.plan_button.pack(side="left")
-        self.approve_button = secondary_button(
-            plan_actions, self.theme, text="Review and Approve", command=self._open_approval
-        )
-        self.approve_button.pack(side="left", padx=(8, 0))
-        self.apply_button = primary_button(plan_actions, self.theme, text="Apply Patch", command=self._start_apply)
-        self.apply_button.pack(side="left", padx=(8, 0))
 
         self.progress_label = self._section_label(scroll, "Execution progress")
         self.log_box = self._section(scroll, "Sanitized log")
@@ -171,13 +191,14 @@ class MysqlPatchView(BaseView):
         self.history_box = self._textbox(scroll)
         history_actions = ctk.CTkFrame(scroll, fg_color="transparent")
         history_actions.pack(fill="x", pady=(0, 8))
-        secondary_button(history_actions, self.theme, text="View Details", command=self._show_details).pack(side="left")
-        secondary_button(history_actions, self.theme, text="Export CSV", command=self._export_csv).pack(
-            side="left", padx=(8, 0)
-        )
-        secondary_button(history_actions, self.theme, text="Export PDF", command=self._export_pdf).pack(
-            side="left", padx=(8, 0)
-        )
+        for label, command, width in (
+            ("View Details", self._show_details, 110),
+            ("Export CSV", self._export_csv, 100),
+            ("Export PDF", self._export_pdf, 100),
+        ):
+            button = secondary_button(history_actions, self.theme, text=label, command=command, width=width)
+            button.configure(height=28, text_color_disabled="#333333")
+            button.pack(side="left", padx=(0 if label == "View Details" else 8, 0))
         self._sync_buttons()
 
     def _label(self, parent, text: str) -> ctk.CTkLabel:
@@ -566,9 +587,9 @@ class MysqlPatchView(BaseView):
                 return
             dialog.destroy()
             self._sync_buttons()
-            self.log("MySQL patch plan approved for dry-run")
+            self.log("MySQL patch plan approved")
 
-        primary_button(dialog, self.theme, text="Approve dry-run", command=_approve).pack(pady=(0, 16))
+        primary_button(dialog, self.theme, text="Approve patch", command=_approve).pack(pady=(0, 16))
 
     def _start_apply(self) -> None:
         server = self._selected_server()
@@ -583,28 +604,60 @@ class MysqlPatchView(BaseView):
                 self._runner_for(server),
                 plan,
                 backup_path=backup,
-                mode="dry_run",
+                mode="execute",
             )
-            verification = self._verification.verify(self._runner_for(server), plan)
+            verification = self._verification.verify(
+                self._runner_for(server),
+                plan,
+                sql_probe=(lambda: self._select_one(server)) if execution.packages_installed else None,
+            )
             self._audit.record(execution, plan, initiated_by=actor, verification=verification)
             return execution, verification
 
-        self.progress_label.configure(text="Execution progress: dry-run started")
+        self.progress_label.configure(text="Execution progress: installing the approved package")
         self._run_async(work, self._show_apply)
 
     def _show_apply(self, result) -> None:
         execution, verification = result
+        installed = "Packages installed." if execution.packages_installed else "No packages installed."
         self.progress_label.configure(
-            text=f"Execution progress: {execution.stage.value}, outcome {execution.outcome.value}. No packages installed."
+            text=f"Execution progress: {execution.stage.value}, outcome {execution.outcome.value}. {installed}"
         )
-        self._write(self.log_box, execution.log_excerpt or execution.stop_reason or "Dry-run finished.")
+        self._write(self.log_box, execution.log_excerpt or execution.stop_reason or "Patch finished.")
         steps = "\n".join(verification.recommended_next_steps)
         self._write(
             self.verify_box,
             f"Outcome: {verification.outcome.value}\n{verification.stop_reason or 'Checks passed.'}\n{steps}",
         )
         self._load_history()
-        self.log(f"MySQL patch dry-run {execution.outcome.value}")
+        self.log(f"MySQL patch {execution.outcome.value}")
+
+    def _select_one(self, server) -> bool:
+        """Confirm MySQL answers after the package install. Uses the saved database login.
+
+        A package update often restarts MySQL, so this waits and tries again for
+        a short time before reporting that SELECT 1 failed.
+        """
+        import time
+
+        from backend.connectors.base import get_connector_from_info
+        from desktop.ssh_tunnel import ssh_tunnel_session
+
+        result = server.to_connection_result()
+        last_error: Exception | None = None
+        for attempt in range(6):
+            try:
+                with ssh_tunnel_session(result) as effective:
+                    connector = get_connector_from_info(effective.db_type, effective.to_connection_info())
+                    if connector.test_connection():
+                        return True
+            except Exception as exc:
+                last_error = exc
+            if attempt < 5:
+                time.sleep(5)
+        if last_error is not None:
+            raise last_error
+        return False
 
     def _load_history(self) -> None:
         server = self._selected_server()

@@ -1,7 +1,8 @@
 """Guarded MySQL patch executor.
 
-Phase 6 runs a dry-run only. It revalidates the approved plan, records the
-stage it reached, and does not send an install, upgrade, reboot, or retry.
+A dry-run revalidates the approved plan and installs nothing. An execute run
+revalidates again, then sends one exact install command. A failed install is
+not retried.
 """
 
 from __future__ import annotations
@@ -12,7 +13,13 @@ from collections.abc import Callable
 from typing import Protocol
 from datetime import datetime, timezone
 
-from backend.services.mysql_patch.command_runner import CommandRunner
+from backend.services.mysql_patch.command_runner import (
+    CommandResult,
+    CommandRunner,
+    apt_install_command,
+    dnf_upgrade_yes_command,
+    is_install_command,
+)
 from backend.services.mysql_patch.errors import MysqlPatchSafetyError
 from backend.services.mysql_patch.models import (
     ExecutionReport,
@@ -24,18 +31,29 @@ from backend.services.mysql_patch.plan_service import PlanService
 from backend.services.mysql_patch.redaction import redact_text
 
 class PackageInstaller(Protocol):
-    """Future guarded installation. This phase does not call it."""
+    """Sends one already revalidated install command."""
 
-    def install_approved(self, runner: CommandRunner, plan: PatchPlan) -> ExecutionReport:
-        """Install one already revalidated plan. Not available in this phase."""
+    def install_approved(self, runner: CommandRunner, plan: PatchPlan) -> CommandResult:
+        """Install one approved plan. The caller does not retry a failure."""
 
 
-class DisabledPackageInstaller:
-    """Refuses installation so a later phase must replace this object deliberately."""
+class GuardedPackageInstaller:
+    """Send the one install command that matches the approved plan."""
 
-    def install_approved(self, runner: CommandRunner, plan: PatchPlan) -> ExecutionReport:
-        del runner, plan
-        raise MysqlPatchSafetyError("Package installation is not enabled")
+    def install_approved(self, runner: CommandRunner, plan: PatchPlan) -> CommandResult:
+        if plan.package_manager.value == "dnf":
+            command = dnf_upgrade_yes_command()
+        elif plan.package_manager.value == "apt":
+            command = apt_install_command(plan.server_package, plan.target_version)
+        else:
+            raise MysqlPatchSafetyError("This package manager cannot be installed from the patch page")
+        if not is_install_command(command):
+            raise MysqlPatchSafetyError("Install command failed its own safety check")
+        result = runner.run(command, timeout=900)
+        if result.exit_code != 0:
+            detail = redact_text(result.stderr or result.stdout) or f"exit {result.exit_code}"
+            raise MysqlPatchSafetyError(f"Package install failed: {detail}")
+        return result
 
 
 StageCallback = Callable[[ExecutionStage, str], None]
@@ -61,7 +79,7 @@ class ServerJobGuard:
 
 
 class PatchExecutor:
-    """Revalidate an approved plan, then stop before any package install."""
+    """Revalidate an approved plan, then either simulate it or install it."""
 
     def __init__(
         self,
@@ -71,7 +89,7 @@ class PatchExecutor:
     ) -> None:
         self._plans = plans or PlanService()
         self._guard = guard or ServerJobGuard()
-        self._installer = installer or DisabledPackageInstaller()
+        self._installer = installer or GuardedPackageInstaller()
 
     def execute(
         self,
@@ -82,15 +100,15 @@ class PatchExecutor:
         mode: str = "dry_run",
         on_stage: StageCallback | None = None,
     ) -> ExecutionReport:
-        """Dry-run the approved plan. `mode="execute"` is refused."""
+        """Dry-run by default. ``mode="execute"`` installs the approved package."""
         started = datetime.now(timezone.utc)
-        if mode != "dry_run":
+        if mode not in {"dry_run", "execute"}:
             return self._report(
                 plan,
                 started=started,
                 stage=ExecutionStage.FAILED,
                 outcome=JobOutcome.FAILED,
-                stop_reason="Only dry-run execution is enabled. Package installation was not started.",
+                stop_reason="Patch mode is not supported. Package installation was not started.",
             )
         if not self._guard.acquire(plan.server_id):
             return self._report(
@@ -101,6 +119,8 @@ class PatchExecutor:
                 stop_reason=f"A patch job is already running for {plan.server_id}",
             )
         try:
+            if mode == "execute":
+                return self._install(runner, plan, backup_path=backup_path, on_stage=on_stage, started=started)
             return self._dry_run(runner, plan, backup_path=backup_path, on_stage=on_stage, started=started)
         finally:
             self._guard.release(plan.server_id)
@@ -168,6 +188,99 @@ class PatchExecutor:
             log_excerpt="Dry-run matched the approved plan. No packages were installed.",
         )
 
+    def _install(
+        self,
+        runner: CommandRunner,
+        plan: PatchPlan,
+        *,
+        backup_path: str | None,
+        on_stage: StageCallback | None,
+        started: datetime,
+    ) -> ExecutionReport:
+        stage = ExecutionStage.REVALIDATED
+        self._notify(on_stage, stage, "Revalidating the approved plan before install")
+        try:
+            checked = self._plans.revalidate(runner, plan, backup_path=backup_path)
+        except Exception as exc:
+            message = redact_text(str(exc)) or "Revalidation failed"
+            return self._report(
+                plan,
+                started=started,
+                stage=stage,
+                outcome=outcome_after_failure(error_text=message, install_was_sent=False),
+                stop_reason=_unfinished(message),
+                log_excerpt=message,
+            )
+        if not checked.execution_allowed:
+            message = redact_text(checked.stop_reason) or "Approved plan is not executable"
+            return self._report(
+                plan,
+                started=started,
+                stage=stage,
+                outcome=outcome_after_failure(error_text=message, install_was_sent=False),
+                stop_reason=_unfinished(message),
+                commands=checked.commands_run,
+                log_excerpt=message,
+            )
+        if _install_was_sent(checked.commands_run):
+            return self._report(
+                plan,
+                started=started,
+                stage=ExecutionStage.EXECUTING,
+                outcome=JobOutcome.PARTIALLY_COMPLETED,
+                stop_reason=(
+                    "An install command was observed during revalidation. "
+                    "No automatic retry will be attempted."
+                ),
+                commands=checked.commands_run,
+            )
+
+        try:
+            if plan.package_manager.value == "dnf":
+                install_command = dnf_upgrade_yes_command()
+            else:
+                install_command = apt_install_command(plan.server_package, plan.target_version)
+        except Exception as exc:
+            message = redact_text(str(exc)) or "Install command was not built"
+            return self._report(
+                plan,
+                started=started,
+                stage=stage,
+                outcome=outcome_after_failure(error_text=message, install_was_sent=False),
+                stop_reason=_unfinished(message),
+                commands=checked.commands_run,
+                log_excerpt=message,
+            )
+        commands = [*checked.commands_run, install_command]
+        stage = ExecutionStage.EXECUTING
+        self._notify(on_stage, stage, "Installing the approved MySQL package")
+        try:
+            self._installer.install_approved(runner, plan)
+        except Exception as exc:
+            message = redact_text(str(exc)) or "Package install failed"
+            return self._report(
+                plan,
+                started=started,
+                stage=stage,
+                outcome=outcome_after_failure(error_text=message, install_was_sent=True),
+                stop_reason=f"The install command was sent and was not retried. {message}",
+                commands=commands,
+                log_excerpt=message,
+            )
+        stage = ExecutionStage.COMPLETED
+        self._notify(on_stage, stage, "Approved MySQL package installed")
+        return self._report(
+            plan,
+            started=started,
+            stage=stage,
+            outcome=JobOutcome.SUCCESS,
+            stop_reason=None,
+            commands=commands,
+            log_excerpt="The approved MySQL package was installed.",
+            dry_run=False,
+            packages_installed=True,
+        )
+
     def _notify(self, on_stage: StageCallback | None, stage: ExecutionStage, message: str) -> None:
         if on_stage is not None:
             on_stage(stage, message)
@@ -182,13 +295,15 @@ class PatchExecutor:
         stop_reason: str | None,
         commands: list[str] | None = None,
         log_excerpt: str | None = None,
+        dry_run: bool = True,
+        packages_installed: bool = False,
     ) -> ExecutionReport:
         return ExecutionReport(
             job_id=str(uuid.uuid4()),
             plan_id=plan.plan_id,
             server_id=plan.server_id,
-            dry_run=True,
-            packages_installed=False,
+            dry_run=dry_run,
+            packages_installed=packages_installed,
             retry_attempted=False,
             stage=stage,
             outcome=outcome,

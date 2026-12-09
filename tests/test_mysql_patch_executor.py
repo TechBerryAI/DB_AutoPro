@@ -35,15 +35,28 @@ def test_dry_run_matches_the_plan_and_installs_nothing():
     assert all("apt-get upgrade" not in command for command in report.commands_run)
 
 
-def test_execute_mode_is_refused_before_any_remote_command():
-    _service, _plan, approved = _approved_plan()
-    report = PatchExecutor().execute(_Boom(), approved, backup_path="C:/backup.sql", mode="execute")
+def test_execute_installs_the_approved_package():
+    from backend.services.mysql_patch.command_runner import apt_install_command
 
-    assert report.outcome == JobOutcome.FAILED
-    assert report.packages_installed is False
-    assert report.stage == ExecutionStage.FAILED
-    assert "not started" in (report.stop_reason or "")
-    assert report.commands_run == []
+    service, _plan, approved = _approved_plan()
+    runner, _preview = _accepted()
+    command = apt_install_command(approved.server_package, approved.target_version)
+    runner.responses[command] = (0, "installed", "")
+
+    report = PatchExecutor(plans=service).execute(
+        runner,
+        approved,
+        backup_path="C:/backup.sql",
+        mode="execute",
+    )
+
+    assert report.outcome == JobOutcome.SUCCESS
+    assert report.dry_run is False
+    assert report.packages_installed is True
+    assert report.retry_attempted is False
+    assert command in report.commands_run
+    assert command in runner.calls
+    assert all("apt-get upgrade" not in item for item in runner.calls)
 
 
 def test_unapproved_plan_is_not_a_dry_run_success():

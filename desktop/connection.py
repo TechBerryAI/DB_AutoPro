@@ -370,13 +370,11 @@ def _adopt_working_path(target: ConnectionResult, working: ConnectionResult) -> 
 
 
 def test_connection(connection: ConnectionResult) -> tuple[bool, str]:
-    """Test connectivity for any engine with automatic path recovery.
+    """Test connectivity for any engine.
 
-    Strategy (fresh-user resilient Connect):
-      1. Honor the form (direct or SSH).
-      2. If that fails and the other path is available, try it.
-      3. For Oracle, auto-start the TNS listener over SSH when it is down.
-      4. On success, mutate ``connection`` so the live session uses the working path.
+    An unchecked Linux SSH box connects only to the database host and port.
+    A checked box uses the SSH tunnel, then the direct port if the tunnel fails.
+    Oracle listener recovery runs only when that SSH box is checked.
     """
     from dataclasses import replace
 
@@ -384,8 +382,9 @@ def test_connection(connection: ConnectionResult) -> tuple[bool, str]:
     from desktop.oracle_listener import listener_appears_down, try_start_oracle_listener
     from desktop.ssh_tunnel import ssh_tunnel_session
 
-    enriched = _enrich_ssh_from_saved(connection)
-    has_ssh = _has_linux_ssh_credentials(enriched)
+    use_ssh = bool(connection.ssh_enabled)
+    enriched = _enrich_ssh_from_saved(connection) if use_ssh else connection
+    has_ssh = use_ssh and _has_linux_ssh_credentials(enriched)
 
     def _with_ssh(base: ConnectionResult, enabled: bool) -> ConnectionResult:
         return replace(
@@ -419,23 +418,20 @@ def test_connection(connection: ConnectionResult) -> tuple[bool, str]:
         except Exception as exc:
             return False, _friendly_error(exc, conn)
 
-    # Preferred order: what the user asked for first, then the alternate path.
+    # Unchecked SSH box: database host and port only. Checked box: tunnel, then direct.
     attempts: list[ConnectionResult] = []
-    prefer_ssh = bool(connection.ssh_enabled and has_ssh)
-    if prefer_ssh:
+    if has_ssh:
         attempts.append(_with_ssh(enriched, True))
         attempts.append(_with_ssh(enriched, False))
     else:
-        attempts.append(_with_ssh(enriched, False))
-        if has_ssh:
-            attempts.append(_with_ssh(enriched, True))
+        attempts.append(_with_ssh(connection, False))
 
     last_error = "Connection failed"
     oracle_listener_tried = False
 
     def _try_oracle_listener_recovery() -> tuple[bool, str] | None:
         nonlocal oracle_listener_tried, last_error
-        if oracle_listener_tried or not has_ssh:
+        if oracle_listener_tried or not has_ssh or not use_ssh:
             return None
         if connection.db_type != DatabaseType.ORACLE:
             return None

@@ -308,3 +308,33 @@ def test_remove_server_persists_and_does_not_reappear(tmp_path, monkeypatch):
     # Reload from disk again — removed profile must stay gone.
     again = load_servers_from_path(path)
     assert {server.name for server in again} == {"keep-me"}
+
+
+def test_engine_tile_puts_the_engine_name_in_the_address_bar(tmp_path, monkeypatch):
+    import customtkinter as ctk
+
+    from backend.models.schemas import DatabaseType
+    from desktop.connection_panel import ConnectionPanel
+    from desktop.theme import ThemeManager
+
+    monkeypatch.setattr("desktop.connection_store.STORE_PATH", tmp_path / "saved_servers.json")
+    root = ctk.CTk()
+    try:
+        panel = ConnectionPanel(root, ThemeManager())
+        panel._on_engine_tile(DatabaseType.POSTGRESQL)
+        assert panel._breadcrumb.cget("text") == (
+            "Control Panel › Server Configuration › PostgreSQL Connection Details"
+        )
+        assert panel._page_title.cget("text") == "PostgreSQL Connection Details"
+        panel._show_tab("General")
+        assert panel._page_title.cget("text") == "All Control Panel Items"
+        assert panel.status_label.cget("text") == "Select a database engine to open its connection form."
+        panel._on_engine_tile(DatabaseType.POSTGRESQL)
+        panel._on_engine_tile(DatabaseType.MYSQL)
+        assert panel._breadcrumb.cget("text") == (
+            "Control Panel › Server Configuration › MySQL Connection Details"
+        )
+        panel._show_tab("General")
+        assert panel._breadcrumb.cget("text") == "Control Panel › Server Configuration"
+    finally:
+        root.destroy()

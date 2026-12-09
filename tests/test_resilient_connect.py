@@ -41,7 +41,7 @@ def test_oracle_port_closed_is_network_block():
     )
 
 
-def test_connect_tries_ssh_after_direct_network_failure(monkeypatch):
+def test_unchecked_ssh_does_not_retry_through_ssh(monkeypatch):
     from desktop import connection as mod
 
     class _Tunnel:
@@ -79,10 +79,10 @@ def test_connect_tries_ssh_after_direct_network_failure(monkeypatch):
 
     conn = _conn(ssh_enabled=False)
     ok, msg = run_connection_test(conn)
-    assert ok is True
-    assert conn.ssh_enabled is True
-    assert "Connected successfully" in msg
-    assert state["n"] >= 2
+    assert ok is False
+    assert conn.ssh_enabled is False
+    assert "via ssh" not in msg.lower()
+    assert state["n"] == 1
 
 
 def test_connect_does_not_ssh_fallback_on_bad_password(monkeypatch):
@@ -173,7 +173,7 @@ def test_oracle_listener_recovery_then_connect(monkeypatch):
         port=1521,
         username="BANKING",
         database="BANKDB",
-        ssh_enabled=False,
+        ssh_enabled=True,
         linux_username="oracle",
         linux_password="123",
         ssh_host="192.168.1.161",

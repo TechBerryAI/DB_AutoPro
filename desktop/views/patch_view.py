@@ -12,8 +12,22 @@ from backend.services.patch_service import PatchService
 from desktop.design_system import card, primary_button, secondary_button
 from desktop.theme import ThemeManager, themed_scrollable_frame
 from desktop.views.base_view import BaseView
+from desktop.views.mysql_patch_view import MysqlPatchView
 from desktop.views.postgres_patch_view import PostgresPatchView, _postgres_connected
 from desktop.win_widgets import win_entry, win_page_header
+
+
+def _session_engine(connection) -> str:
+    if connection is None:
+        return ""
+    db_type = getattr(connection, "db_type", None)
+    value = getattr(db_type, "value", db_type)
+    return str(value or "").strip().lower()
+
+
+def uses_mysql_patch_workflow(connection) -> bool:
+    """The Patching page shows MySQL package patching for a MySQL session."""
+    return _session_engine(connection) == "mysql"
 
 
 def uses_postgres_patch_workflow(connection) -> bool:
@@ -22,16 +36,20 @@ def uses_postgres_patch_workflow(connection) -> bool:
 
 
 class PatchView(BaseView):
-    """SQL patch execution and history. PostgreSQL sessions use the reviewed administration workflow."""
+    """SQL patch execution and history. MySQL and PostgreSQL sessions use their own patch pages."""
 
     def __init__(self, master, theme: ThemeManager, log_callback=None, **kwargs) -> None:
         super().__init__(master, theme, log_callback, **kwargs)
         self.service = PatchService()
         self._postgres_page = None
+        self._mysql_page = None
         self._build()
 
     def refresh(self, *, force: bool = False) -> None:
         """Re-sync patching page with the active connection."""
+        if self._mysql_page is not None:
+            self._mysql_page.refresh(force=force)
+            return
         if self._postgres_page is not None:
             self._postgres_page.refresh(force=force)
             return
@@ -42,6 +60,7 @@ class PatchView(BaseView):
 
     def _clear(self) -> None:
         self._postgres_page = None
+        self._mysql_page = None
         for child in list(self.winfo_children()):
             child.destroy()
 
@@ -49,6 +68,16 @@ class PatchView(BaseView):
         self._clear()
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
+        if uses_mysql_patch_workflow(self.connection):
+            self._mysql_page = MysqlPatchView(
+                self,
+                self.theme,
+                log_callback=self.log_callback,
+                connection=self.connection,
+                employee=self.employee,
+            )
+            self._mysql_page.grid(row=0, column=0, sticky="nsew")
+            return
         if uses_postgres_patch_workflow(self.connection):
             self._postgres_page = PostgresPatchView(
                 self,
