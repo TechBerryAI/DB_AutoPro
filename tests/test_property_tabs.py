@@ -40,6 +40,9 @@ def test_general_holds_the_session_and_permissions_does_not():
             auth_database="admin",
         )
         panel.show_saved_server(server, live=None)
+        # Tab changes reload the profile by name. Keep this test on the object
+        # it built, instead of a Ganesh_Postgres profile saved on one PC.
+        panel._server = lambda name, _server=server: _server if name == _server.name else None
         root.update()
 
         general = _rows(panel)
