@@ -230,6 +230,7 @@ class MigrationView(BaseView):
         self._cancel = threading.Event()
         self._busy = False
         self._close_test_notice()
+        self._close_migration_notice()
         self._dest_manual = False
         self._target_ssh_server = None
         self._plan = None
@@ -833,10 +834,19 @@ class MigrationView(BaseView):
         )
 
     def _discover_source_databases(self) -> None:
-        """List databases on the current PostgreSQL session or the typed source host."""
+        """List databases on the current session or the typed source host."""
         self._discover_generation = getattr(self, "_discover_generation", 0) + 1
         generation = self._discover_generation
         kind = self._side_type("source")
+        if self._method("source") == METHOD_SESSION and kind != ORACLE:
+            from desktop.pg_migration_flow import session_database_choices
+
+            names = session_database_choices(self.connection)
+            if names:
+                self._set_discovered_databases("source", names, names[0])
+            else:
+                self._reset_database_list("source")
+            return
         if pair_capability(kind, POSTGRESQL) is None and kind != POSTGRESQL:
             return
         server = self._peek_server("source")
@@ -844,14 +854,39 @@ class MigrationView(BaseView):
             self._reset_database_list("source")
             return
         probe = (getattr(server, "database", "") or "").strip() or server_probe_database(kind) or ""
+        oracle_session = self._method("source") == METHOD_SESSION and kind == ORACLE
+        if oracle_session:
+            service = str(getattr(self.connection, "database", "") or probe).strip()
+            probe = service or probe
+            from backend.services.migration_framework.discovery import oracle_container_names
+
+            seeded = oracle_container_names([], probe)
+            if seeded:
+                self._set_discovered_databases(
+                    "source",
+                    seeded,
+                    probe if probe in seeded else seeded[0],
+                )
         current = self._side_database("source") or probe
         box = self.source_db_list
-        box.configure(values=["Loading databases ..."])
-        box.set("Loading databases ...")
+        if not oracle_session:
+            box.configure(values=["Loading databases ..."])
+            box.set("Loading databases ...")
 
         def finish(names: list[str], failed: str = "") -> None:
             if generation != getattr(self, "_discover_generation", 0):
                 return
+            if oracle_session:
+                from backend.services.migration_framework.discovery import oracle_container_names
+
+                service = str(getattr(self.connection, "database", "") or probe).strip()
+                merged = oracle_container_names(names, service)
+                if merged:
+                    preferred = self._side_database("source")
+                    if preferred not in merged:
+                        preferred = service if service in merged else merged[0]
+                    self._set_discovered_databases("source", merged, preferred)
+                    return
             if names:
                 self._set_discovered_databases("source", names, current)
             else:
@@ -1214,9 +1249,19 @@ class MigrationView(BaseView):
         if side != "source":
             return
         box = self.source_db_list
+        if self._method("source") == METHOD_SESSION and self._side_type("source") == ORACLE:
+            from backend.services.migration_framework.discovery import oracle_container_names
+
+            service = str(getattr(self.connection, "database", "") or "").strip()
+            names = oracle_container_names(names, service)
+            if not current or current not in names:
+                current = service if service in names else (names[0] if names else "")
+        elif self._method("source") == METHOD_SESSION:
+            from desktop.pg_migration_flow import session_database_choices
+
+            names = session_database_choices(self.connection)
+            current = names[0] if names else ""
         values = list(dict.fromkeys([name for name in names if name and is_listed_database_name(name)]))
-        if current and is_listed_database_name(current) and current not in values:
-            values.insert(0, current)
         if not values:
             values = ["(none discovered)"]
         box.configure(values=values)
@@ -1276,8 +1321,21 @@ class MigrationView(BaseView):
                 raise ValueError(error)
         elif not name:
             raise ValueError(f"Enter the {side} database name.")
+        container = None
+        if kind == ORACLE and side == "source":
+            from backend.services.migration_framework.discovery import oracle_listener_service
+
+            service = (getattr(server, "database", "") or "").strip()
+            if self._method("source") == METHOD_SESSION:
+                service = str(getattr(self.connection, "database", "") or service).strip()
+            name, container = oracle_listener_service(name, service)
         with open_migration_endpoint(server, name, self.connection) as result:
-            yield result, self._connector_from_result(side, result, kind)
+            connector = self._connector_from_result(side, result, kind)
+            if container:
+                extras = dict(getattr(connector.config, "extra_options", None) or {})
+                extras["oracle_container"] = container
+                connector.config.extra_options = extras
+            yield result, connector
 
     @contextmanager
     def _open_pair(self, *, target_server_only: bool = False):
@@ -1384,7 +1442,13 @@ class MigrationView(BaseView):
         elif kind == MSSQL:
             rows = connector.execute_query("SELECT DB_NAME() AS database_name")
         elif kind == ORACLE:
-            rows = connector.execute_query("SELECT sys_context('USERENV','CURRENT_SCHEMA') AS database_name FROM dual")
+            rows = connector.execute_query(
+                "SELECT sys_context('USERENV','CON_NAME') AS database_name FROM dual"
+            )
+            observed = str((rows or [{}])[0].get("database_name") or "").strip()
+            if observed:
+                return observed
+            return str(getattr(getattr(connector, "config", None), "database", "") or "")
         else:
             return str(getattr(getattr(connector, "config", None), "database", "") or "")
         return str((rows or [{}])[0].get("database_name") or "")
@@ -1398,11 +1462,16 @@ class MigrationView(BaseView):
         height: int = 300,
         info: bool = False,
     ):
-        """Same Connect-style popup used after server connect."""
+        """Same Connect-style popup used after server connect.
+
+        Only one migration dialog stays open. Leaving a dialog up for every
+        server piled up closed windows until Tk crashed.
+        """
+        self._close_migration_notice()
         try:
             from desktop.overlay import alert
 
-            return alert(
+            dialog = alert(
                 self.winfo_toplevel(),
                 self.theme,
                 title=title,
@@ -1413,11 +1482,27 @@ class MigrationView(BaseView):
             )
         except Exception:
             return None
+        self._migration_notice = dialog
+        return dialog
+
+    def _close_migration_notice(self) -> None:
+        dialog = getattr(self, "_migration_notice", None)
+        self._migration_notice = None
+        if dialog is None:
+            return
+        try:
+            if dialog.winfo_exists():
+                dialog._on_close()
+        except Exception:
+            pass
 
     def _close_test_notice(self) -> None:
         dialog = getattr(self, "_test_notice", None)
         self._test_notice = None
         if dialog is None:
+            return
+        if dialog is getattr(self, "_migration_notice", None):
+            self._close_migration_notice()
             return
         try:
             if dialog.winfo_exists():
@@ -2868,7 +2953,7 @@ class MigrationView(BaseView):
             f"{(result.summary or '').strip()}"
         )
         success = result.status == "Completed and verified"
-        # All-skipped / warnings are not a successful data load on MongoDB/SQL targets.
+        # Skip-existing still finishes with a warning: the existing rows were left unchanged.
         self._migration_alert(
             "Migration finished" if result.status.startswith("Completed") else "Migration did not complete cleanly",
             detail,

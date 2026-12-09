@@ -592,7 +592,8 @@ def test_replace_is_explicit_in_the_audit_and_backup_is_not_marked_proven(monkey
         count_source=lambda _name: 1,
         cancel=threading.Event(),
     )
-    assert result.status == "Completed with warnings"
+    assert result.status == "Completed and verified"
+    assert "Existing tables were replaced" in result.summary
     assert any(sql.startswith("DROP TABLE `orders`") for sql in target.statements)
     details = rows[-1][4]
     assert details["backup_proven"] is False

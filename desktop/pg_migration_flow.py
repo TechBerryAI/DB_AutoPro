@@ -113,6 +113,24 @@ def is_listed_database_name(value: str) -> bool:
     return not lowered.startswith(("test ", "loading ", "connect ", "("))
 
 
+def session_database_choices(live: Any) -> list[str]:
+    """Database the desktop session is connected to.
+
+    Current session does not list every database on the server, and it does not
+    list databases that belong to other saved connections. Oracle is the
+    exception: its Databases page is the container list, not one schema name.
+    """
+    if _norm(_db_type_value(getattr(live, "db_type", ""))) == ORACLE:
+        from backend.services.migration_framework.discovery import oracle_container_names
+
+        service = str(getattr(live, "database", "") or "").strip()
+        return [name for name in oracle_container_names([], service) if is_listed_database_name(name)]
+    name = str(getattr(live, "database", "") or "").strip()
+    if not is_listed_database_name(name):
+        return []
+    return [name]
+
+
 def saved_server_choices(servers: list[Any]) -> list[str]:
     labels = [server_choice_label(server) for server in servers]
     return labels or ["(none)"]

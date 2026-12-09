@@ -186,7 +186,7 @@ def run_migration(
                 outcomes,
                 migration_id,
             )
-        if any(item.action in {"unsupported", "skipped", "replaced"} for item in outcomes):
+        if any(item.action in {"unsupported", "skipped"} for item in outcomes):
             return MigrationRun(
                 "Completed with warnings",
                 "Schema objects were created. Data was not copied. Some objects were skipped or unsupported.",
@@ -216,10 +216,10 @@ def run_migration(
             outcomes,
             migration_id,
         )
-    if any(item.action in {"unsupported", "skipped", "replaced"} for item in outcomes):
+    if any(item.action in {"unsupported", "skipped"} for item in outcomes):
         return MigrationRun(
             "Completed with warnings",
-            "The migration finished and verified copied tables. Some objects were skipped, replaced, or unsupported.",
+            "The migration finished and verified copied tables. Some objects were skipped or unsupported.",
             outcomes,
             migration_id,
         )

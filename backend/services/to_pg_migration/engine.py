@@ -123,10 +123,20 @@ def run_to_pg_migration(
             mismatched.append(spec.name)
     if mismatched:
         return _finish("Verification failed", "Row counts do not match for: " + ", ".join(mismatched) + ".", outcomes, migration_id)
-    status = "Completed with warnings" if any(item.action in {"skipped", "dropped"} for item in outcomes) else "Completed and verified"
-    summary = "PostgreSQL row counts match the source." if status == "Completed and verified" else "The PostgreSQL migration finished with tables skipped or replaced."
+    replaced = any(item.action == "dropped" for item in outcomes)
+    status = "Completed with warnings" if any(item.action == "skipped" for item in outcomes) else "Completed and verified"
+    if status == "Completed and verified" and replaced:
+        summary = "Existing tables were replaced. PostgreSQL row counts match the source."
+    elif status == "Completed and verified":
+        summary = "PostgreSQL row counts match the source."
+    else:
+        summary = "The PostgreSQL migration finished with tables skipped. Existing tables were left unchanged."
     if scope == SCOPE_SCHEMA and status == "Completed and verified":
-        summary = "PostgreSQL tables were created. No rows were copied."
+        summary = (
+            "Existing PostgreSQL tables were replaced. No rows were copied."
+            if replaced
+            else "PostgreSQL tables were created. No rows were copied."
+        )
     return _finish(status, summary, outcomes, migration_id)
 
 
