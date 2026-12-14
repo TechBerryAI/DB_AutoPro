@@ -98,6 +98,26 @@ def _restore_wants_gzip(request: RestoreRequest, backup_path: Path, *, path_know
     return False
 
 
+def _namespace_piece(name: str, label: str) -> str:
+    text = (name or "").strip()
+    if not text or any(char in text for char in '/\\."$*<>:|?\n\r'):
+        raise RestoreError(f"{label} name cannot be used in --nsInclude.")
+    return text
+
+
+def _ns_include(database: str, collection: str | None = None) -> str:
+    """Build the supported mongorestore namespace filter.
+
+    ``--db`` is deprecated. A database restore uses ``database.*``.
+    A single collection uses ``database.collection``.
+    """
+    db_name = _namespace_piece(database, "Database")
+    if collection:
+        coll_name = _namespace_piece(collection, "Collection")
+        return f"--nsInclude={db_name}.{coll_name}"
+    return f"--nsInclude={db_name}.*"
+
+
 def _is_remote_path(path: str) -> bool:
     normalized = path.replace("\\", "/")
     if len(normalized) >= 2 and normalized[1] == ":":
@@ -158,6 +178,8 @@ def plan_mongorestore(request: RestoreRequest, backup_path: Path) -> Mongorestor
         if path_known and not backup_path.is_dir():
             raise RestoreError("All-databases restore requires a backup folder path.")
         source = _source_path_text(request, backup_path)
+        if request.drop_existing:
+            extra.append("--drop")
         if _restore_wants_gzip(request, backup_path, path_known=path_known):
             extra.append("--gzip")
 
@@ -165,6 +187,7 @@ def plan_mongorestore(request: RestoreRequest, backup_path: Path) -> Mongorestor
         if not db:
             raise RestoreError("Database name is required for specific-database restore.")
         source = _source_path_text(request, backup_path)
+        extra.append(_ns_include(db))
         if request.drop_existing:
             extra.append("--drop")
         if _restore_wants_gzip(request, backup_path, path_known=path_known):
@@ -182,6 +205,7 @@ def plan_mongorestore(request: RestoreRequest, backup_path: Path) -> Mongorestor
                 "Single-collection restore source must be a .bson or .bson.gz file."
             )
         source = _source_path_text(request, backup_path)
+        extra.append(_ns_include(db, coll))
         if request.drop_existing:
             extra.append("--drop")
         if _restore_wants_gzip(request, backup_path, path_known=path_known):
@@ -193,9 +217,11 @@ def plan_mongorestore(request: RestoreRequest, backup_path: Path) -> Mongorestor
         if path_known and not _is_archive_file(backup_path):
             raise RestoreError("Archive restore source must be a .archive or .archive.gz file.")
         extra.append(f"--archive={_source_path_text(request, backup_path)}")
+        if db:
+            extra.append(_ns_include(db))
         if _restore_wants_gzip(request, backup_path, path_known=path_known):
             extra.append("--gzip")
-        if db and request.drop_existing:
+        if request.drop_existing:
             extra.append("--drop")
 
     else:
@@ -227,10 +253,6 @@ def format_mongorestore_preview(
     )
     parts = [mongorestore_bin, f"--host {host}", f"--port {port}", auth]
     parts.extend(plan.extra_flags)
-    if plan.database:
-        parts.append(f"--db {plan.database}")
-    if plan.collection:
-        parts.append(f"--collection {plan.collection}")
     if plan.source_path and not plan.uses_archive_flags:
         parts.append(plan.source_path)
     return " ".join(parts)

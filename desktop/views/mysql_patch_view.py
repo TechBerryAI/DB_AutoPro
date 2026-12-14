@@ -370,7 +370,7 @@ class MysqlPatchView(BaseView):
         ssh = self._ssh_options(server)
 
         def work() -> RemoteBackupCheck:
-            return self._remote_browser.validate_file(ssh, directory, name)
+            return self._remote_browser.validate_file(ssh, directory, name, database=server.database)
 
         def done(check: RemoteBackupCheck) -> None:
             self._set_backup_path(check.path)
@@ -485,6 +485,7 @@ class MysqlPatchView(BaseView):
                 self._runner_for(server),
                 server_id=server.name,
                 backup_path=backup,
+                database=server.database,
             ),
             self._show_precheck,
         )
@@ -524,6 +525,7 @@ class MysqlPatchView(BaseView):
                 self._runner_for(server),
                 server_id=server.name,
                 backup_path=backup,
+                database=server.database,
             ),
             self._show_preview,
         )
@@ -604,6 +606,7 @@ class MysqlPatchView(BaseView):
                 self._runner_for(server),
                 plan,
                 backup_path=backup,
+                database=server.database,
                 mode="execute",
             )
             verification = self._verification.verify(

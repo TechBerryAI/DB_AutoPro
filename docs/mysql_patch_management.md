@@ -29,11 +29,11 @@ Apply Patch rechecks the plan, then installs that one approved package. MySQL co
 
 1. Save the MySQL server under **Servers** with SSH enabled, a Linux user, and the SSH host.
 2. Take a backup with **Backup** and keep that file.
-3. The precheck only checks that the file can be read. It does not prove the backup can be restored.
+3. The precheck checks that the file starts like a MySQL dump and mentions the selected database. It does not restore the file.
 4. Plan a maintenance window. An Ubuntu MySQL package update commonly restarts MySQL. This app does not know your change calendar.
 5. An unknown SSH host key is rejected. Read the fingerprint on the server and type it into the trust dialog. The presented fingerprint is not saved by itself. A changed key is rejected and is not replaced.
 
-The remote user must be root or have passwordless `sudo`. The app will not ask for a sudo password.
+The remote user must be root, have passwordless `sudo`, or have the saved Linux password accepted by `sudo`. The password is sent only on the SSH input stream and is not written into the command or the log. CentOS installs the exact approved package version, not whatever `dnf upgrade` would choose later.
 
 ## Using the page
 

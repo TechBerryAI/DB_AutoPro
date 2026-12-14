@@ -40,6 +40,70 @@ audit = get_audit_logger()
 _operations: dict[str, OperationResult] = {}
 
 
+def _mongo_backup_storage_dir(path: str) -> str:
+    """Keep dumps out of the MongoDB install directory.
+
+    ``/riya/standalone`` holds data, logs, and the database tools. Backups
+    belong in ``/riya/standalone/backups``. Any other selected folder is kept.
+    """
+    cleaned = (path or "").strip().replace("\\", "/").rstrip("/")
+    if cleaned == "/riya/standalone":
+        return "/riya/standalone/backups"
+    return cleaned
+
+
+def _directory_has_dump_files(path: Path) -> bool:
+    suffixes = (
+        ".bson",
+        ".bson.gz",
+        ".metadata.json",
+        ".metadata.json.gz",
+        ".archive",
+        ".archive.gz",
+    )
+    return any(
+        item.is_file() and item.name.lower().endswith(suffixes) for item in path.rglob("*")
+    )
+
+
+def _write_local_mongo_config(conn, auth_database: str) -> Path:
+    import os
+    import tempfile
+
+    from backend.services.ssh_client import mongo_tools_config_document
+
+    descriptor, name = tempfile.mkstemp(prefix="db_autopro_mongo_", suffix=".yaml")
+    os.close(descriptor)
+    path = Path(name)
+    path.write_text(
+        mongo_tools_config_document(
+            host=str(conn.host),
+            port=int(conn.port),
+            username=str(conn.username or ""),
+            password=str(conn.password or ""),
+            auth_database=auth_database or "admin",
+        ),
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def _require_mongo_connection(conn, error_type: type[Exception]) -> None:
+    from backend.connectors.base import get_connector_from_info
+    from backend.core.exceptions import ConnectorError
+    from backend.services.ssh_client import redact_secret
+
+    try:
+        get_connector_from_info(DatabaseType.MONGODB, conn).test_connection()
+    except ConnectorError as exc:
+        message = redact_secret(str(exc), getattr(conn, "password", "") or "")
+        raise error_type(f"MongoDB connection check failed: {message}") from exc
+
+
 def _cli_not_found_error(tool: str) -> BackupError:
     install_hints = {
         "pg_dump": "Install PostgreSQL for Windows and add its bin folder to PATH.",
@@ -367,6 +431,9 @@ class BackupService:
         progress_callback: Callable[[float, str], None] | None,
     ) -> Path:
         conn = resolve_connection(request.profile)
+        if progress_callback:
+            progress_callback(0.05, "Checking the MongoDB connection...")
+        _require_mongo_connection(conn, BackupError)
         db = self._mongo_target_database(request)
         if request.collection and not db:
             raise BackupError("Select a database when backing up a single collection.")
@@ -407,6 +474,7 @@ class BackupService:
         auth_db = opts.get("auth_source") or opts.get("authSource") or "admin"
         db = self._mongo_target_database(request)
         from backend.services.mongo_tools import resolve_local_mongo_tool
+        from backend.services.ssh_client import redact_secret
 
         preferred = request.remote_binary_path or opts.get("mongodump_path")
         try:
@@ -416,11 +484,16 @@ class BackupService:
             raise _cli_not_found_error("mongodump") from exc
         cmd = [
             mongodump_bin,
-            "--host", conn.host,
-            "--port", str(conn.port),
-            "--username", conn.username,
-            "--password", conn.password,
-            "--authenticationDatabase", str(auth_db),
+            "--config",
+            "",
+            "--host",
+            conn.host,
+            "--port",
+            str(conn.port),
+            "--username",
+            conn.username,
+            "--authenticationDatabase",
+            auth_db,
         ]
         if db:
             cmd.extend(["--db", db])
@@ -429,22 +502,29 @@ class BackupService:
         if request.gzip_archive:
             cmd.append("--gzip")
         cmd.extend(["--out", str(dump_dir)])
+        config_path: Path | None = None
         try:
+            config_path = _write_local_mongo_config(conn, auth_db)
+            cmd[2] = str(config_path)
             result = subprocess.run(cmd, capture_output=True, text=True)
         except FileNotFoundError as exc:
             shutil.rmtree(dump_dir, ignore_errors=True)
             raise _cli_not_found_error("mongodump") from exc
+        finally:
+            if config_path is not None:
+                config_path.unlink(missing_ok=True)
         if result.returncode != 0:
             shutil.rmtree(dump_dir, ignore_errors=True)
-            detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
+            detail = redact_secret(
+                result.stderr.strip() or result.stdout.strip() or "unknown error",
+                conn.password,
+            )
             raise BackupError(f"mongodump failed: {detail}")
-        if not any(dump_dir.rglob("*")):
+        if not _directory_has_dump_files(dump_dir):
             shutil.rmtree(dump_dir, ignore_errors=True)
             raise BackupError("mongodump finished but no backup files were created.")
-        from backend.services.ssh_client import flatten_mongodump_output
-
-        if db:
-            flatten_mongodump_output(dump_dir, db)
+        if progress_callback:
+            progress_callback(1.0, f"Backup verified in {dump_dir}")
         return dump_dir
 
     def _backup_mongodb_local_via_ssh(
@@ -459,9 +539,11 @@ class BackupService:
         from backend.services.ssh_client import (
             build_mongodump_remote_command,
             download_remote_directory,
-            flatten_mongodump_output,
+            install_remote_mongo_config,
             resolve_remote_mongo_endpoint,
             remote_backup_folder_name,
+            remote_dump_contains_backup_files,
+            redact_secret,
             remove_remote_path,
             resolve_remote_mongodump_path,
             run_ssh_command,
@@ -493,34 +575,60 @@ class BackupService:
             raise BackupError(str(exc)) from exc
         remote_stage = f"/tmp/{remote_backup_folder_name(request.backup_folder_name, db or 'all')}"
 
-        if progress_callback:
-            progress_callback(0.35, f"Running mongodump on Linux server ({mongodump_path})...")
-
-        remote_cmd = build_mongodump_remote_command(
-            mongodump_path=mongodump_path,
-            mongo_host=mongo_host,
-            mongo_port=mongo_port,
-            username=conn.username,
-            password=conn.password,
-            auth_database=str(auth_db),
-            database=db,
-            output_dir=remote_stage,
-            collection=request.collection,
-            gzip=bool(request.gzip_archive),
-        )
-        exit_code, stdout, stderr = run_ssh_command(
-            ssh_host=ssh["ssh_host"],
-            fallback_host=ssh["fallback_host"],
-            ssh_port=ssh["ssh_port"],
-            username=ssh["username"],
-            password=ssh["password"],
-            command=remote_cmd,
-            timeout=1800,
-        )
+        config_path = ""
+        exit_code = 1
+        stdout = ""
+        stderr = ""
+        try:
+            if progress_callback:
+                progress_callback(0.35, f"Running mongodump on Linux server ({mongodump_path})...")
+            config_path = install_remote_mongo_config(
+                ssh,
+                host=mongo_host,
+                port=mongo_port,
+                username=conn.username,
+                password=conn.password,
+                auth_database=str(auth_db),
+            )
+            remote_cmd = build_mongodump_remote_command(
+                mongodump_path=mongodump_path,
+                mongo_host=mongo_host,
+                mongo_port=mongo_port,
+                username=conn.username,
+                password=conn.password,
+                auth_database=str(auth_db),
+                database=db,
+                output_dir=remote_stage,
+                collection=request.collection,
+                gzip=bool(request.gzip_archive),
+                config_path=config_path,
+            )
+            exit_code, stdout, stderr = run_ssh_command(
+                ssh_host=ssh["ssh_host"],
+                fallback_host=ssh["fallback_host"],
+                ssh_port=ssh["ssh_port"],
+                username=ssh["username"],
+                password=ssh["password"],
+                command=remote_cmd,
+                timeout=1800,
+            )
+        finally:
+            if config_path:
+                try:
+                    remove_remote_path(ssh, config_path)
+                except RuntimeError:
+                    logger.warning("Could not remove MongoDB tool settings file")
         if exit_code != 0:
             shutil.rmtree(dump_dir, ignore_errors=True)
-            detail = stderr.strip() or stdout.strip() or "unknown error"
+            detail = redact_secret(stderr.strip() or stdout.strip() or "unknown error", conn.password)
             raise BackupError(f"Remote mongodump failed: {detail}")
+        if not remote_dump_contains_backup_files(ssh, remote_stage):
+            shutil.rmtree(dump_dir, ignore_errors=True)
+            try:
+                remove_remote_path(ssh, remote_stage)
+            except RuntimeError:
+                pass
+            raise BackupError("mongodump finished but no backup files were created on the Linux server.")
 
         try:
             if progress_callback:
@@ -535,15 +643,12 @@ class BackupService:
             except RuntimeError:
                 logger.warning("Could not remove remote staging folder: %s", remote_stage)
 
-        if not any(dump_dir.rglob("*")):
+        if not _directory_has_dump_files(dump_dir):
             shutil.rmtree(dump_dir, ignore_errors=True)
             raise BackupError("Backup download finished but the local folder is empty.")
 
-        if db:
-            flatten_mongodump_output(dump_dir, db)
-
         if progress_callback:
-            progress_callback(1.0, "Backup saved on this PC")
+            progress_callback(1.0, "Backup saved on this PC and the dump files were verified")
         return dump_dir
 
     def _backup_mongodb_remote(
@@ -560,8 +665,12 @@ class BackupService:
             build_mongodump_remote_command,
             download_remote_directory,
             ensure_remote_backup_dir,
-            flatten_remote_mongodump_output,
+            install_remote_mongo_config,
+            prepare_remote_output_dir,
             remote_backup_folder_name,
+            remote_directory_exists,
+            remote_dump_contains_backup_files,
+            redact_secret,
             remote_posix_path,
             remove_remote_path,
             resolve_remote_mongo_endpoint,
@@ -624,8 +733,10 @@ class BackupService:
                 + "\n".join(discovery_errors)
             )
 
-        selected_dir = (request.remote_output_dir or "").strip()
-        backup_root = selected_dir or dest_ssh.get("remote_backup_dir") or ""
+        selected_dir = _mongo_backup_storage_dir((request.remote_output_dir or "").strip())
+        backup_root = selected_dir or _mongo_backup_storage_dir(
+            str(dest_ssh.get("remote_backup_dir") or "")
+        )
         opts = conn.extra_options or {}
         auth_db = opts.get("auth_source") or opts.get("authSource") or "admin"
         db = self._mongo_target_database(request)
@@ -643,51 +754,86 @@ class BackupService:
                 allow_fallback=not bool(selected_dir),
             )
         except RuntimeError as exc:
-            raise BackupError(str(exc)) from exc
+            selected = (backup_root or "").rstrip("/")
+            if selected and remote_directory_exists(dest_ssh, selected):
+                backup_root = selected
+            elif (
+                selected == "/riya/standalone/backups"
+                and remote_directory_exists(dest_ssh, "/riya/standalone")
+            ):
+                backup_root = selected
+            else:
+                raise BackupError(str(exc)) from exc
 
         folder = remote_backup_folder_name(request.backup_folder_name, db or "all")
         remote_out = f"{backup_root.rstrip('/')}/{folder}"
         same_host = str(exec_ssh.get("ssh_host")) == str(dest_ssh.get("ssh_host"))
         dump_target = remote_out if same_host else f"/tmp/{folder}"
+        try:
+            prepare_remote_output_dir(exec_ssh if same_host else dest_ssh, dump_target)
+            if not same_host:
+                prepare_remote_output_dir(dest_ssh, remote_out)
+        except RuntimeError as exc:
+            raise BackupError(str(exc)) from exc
 
-        if progress_callback:
-            progress_callback(
-                0.3,
-                f"Running mongodump on {exec_ssh.get('ssh_host')} → {dump_target}...",
+        config_path = ""
+        exit_code = 1
+        stdout = ""
+        stderr = ""
+        try:
+            if progress_callback:
+                progress_callback(
+                    0.3,
+                    f"Running mongodump on {exec_ssh.get('ssh_host')} → {dump_target}...",
+                )
+            config_path = install_remote_mongo_config(
+                exec_ssh,
+                host=mongo_host,
+                port=mongo_port,
+                username=conn.username,
+                password=conn.password,
+                auth_database=str(auth_db),
             )
-
-        remote_cmd = build_mongodump_remote_command(
-            mongodump_path=mongodump_path,
-            mongo_host=mongo_host,
-            mongo_port=mongo_port,
-            username=conn.username,
-            password=conn.password,
-            auth_database=str(auth_db),
-            database=db,
-            output_dir=dump_target,
-            collection=request.collection,
-            gzip=bool(request.gzip_archive),
-        )
-        exit_code, stdout, stderr = run_ssh_command(
-            ssh_host=exec_ssh["ssh_host"],
-            fallback_host=exec_ssh["fallback_host"],
-            ssh_port=exec_ssh["ssh_port"],
-            username=exec_ssh["username"],
-            password=exec_ssh["password"],
-            command=remote_cmd,
-            timeout=1800,
-        )
+            remote_cmd = build_mongodump_remote_command(
+                mongodump_path=mongodump_path,
+                mongo_host=mongo_host,
+                mongo_port=mongo_port,
+                username=conn.username,
+                password=conn.password,
+                auth_database=str(auth_db),
+                database=db,
+                output_dir=dump_target,
+                collection=request.collection,
+                gzip=bool(request.gzip_archive),
+                config_path=config_path,
+            )
+            exit_code, stdout, stderr = run_ssh_command(
+                ssh_host=exec_ssh["ssh_host"],
+                fallback_host=exec_ssh["fallback_host"],
+                ssh_port=exec_ssh["ssh_port"],
+                username=exec_ssh["username"],
+                password=exec_ssh["password"],
+                command=remote_cmd,
+                timeout=1800,
+            )
+        finally:
+            if config_path:
+                try:
+                    remove_remote_path(exec_ssh, config_path)
+                except RuntimeError:
+                    logger.warning("Could not remove MongoDB tool settings file")
         if exit_code != 0:
-            detail = stderr.strip() or stdout.strip() or "unknown error"
+            detail = redact_secret(stderr.strip() or stdout.strip() or "unknown error", conn.password)
             if "No such file or directory" in detail and "mongodump" in detail:
                 detail += (
                     "\n\nThe mongodump binary path is wrong on the Linux server. "
                     "Update 'Mongodump binary' in Backup, or install MongoDB Database Tools."
                 )
             raise BackupError(f"Remote mongodump failed: {detail}")
-
-        if db:
-            flatten_remote_mongodump_output(exec_ssh, dump_target, db)
+        if not remote_dump_contains_backup_files(exec_ssh, dump_target):
+            raise BackupError(
+                f"mongodump finished but no backup files were found in {dump_target}."
+            )
 
         if not same_host:
             if progress_callback:
@@ -710,9 +856,14 @@ class BackupService:
                     remove_remote_path(exec_ssh, dump_target)
                 except RuntimeError:
                     logger.warning("Could not remove staging folder: %s", dump_target)
+            if not remote_dump_contains_backup_files(dest_ssh, remote_out):
+                raise BackupError(
+                    f"The backup was created on {exec_ssh.get('ssh_host')} but no dump files "
+                    f"were found at {remote_out}."
+                )
 
         if progress_callback:
-            progress_callback(1.0, f"Remote backup completed on {dest_ssh.get('ssh_host')}")
+            progress_callback(1.0, f"Backup verified on {dest_ssh.get('ssh_host')}: {remote_out}")
 
         return remote_posix_path(remote_out)
 

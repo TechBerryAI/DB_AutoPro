@@ -1659,6 +1659,8 @@ class RestoreView(BaseView):
             text="Starting restore...",
             text_color=self.theme.c("text_primary"),
         )
+        self.results.delete("1.0", "end")
+        self.results.insert("end", "Restore in progress...\n")
 
         def task():
             try:

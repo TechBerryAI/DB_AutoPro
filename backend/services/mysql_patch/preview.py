@@ -18,6 +18,7 @@ from backend.services.mysql_patch.command_runner import (
     apt_simulate_command,
     dnf_upgrade_assumeno_command,
     is_allowed_command,
+    resolve_privilege,
 )
 from backend.services.mysql_patch.errors import MysqlPatchSafetyError
 from backend.services.mysql_patch.models import (
@@ -78,9 +79,12 @@ class PackagePreviewService:
         *,
         server_id: str,
         backup_path: str | None = None,
+        database: str | None = None,
     ) -> PackagePreviewReport:
         """Return an accepted preview or a fail-closed stop reason."""
-        precheck = self._precheck.precheck(runner, server_id=server_id, backup_path=backup_path)
+        precheck = self._precheck.precheck(
+            runner, server_id=server_id, backup_path=backup_path, database=database
+        )
         report = PackagePreviewReport(
             server_id=precheck.server_id,
             checked_at=datetime.now(timezone.utc),
@@ -166,7 +170,7 @@ class PackagePreviewService:
         target_version: str,
     ) -> PackagePreviewReport:
         try:
-            command = dnf_upgrade_assumeno_command()
+            command = dnf_upgrade_assumeno_command(target_version, privilege=resolve_privilege(runner))
         except MysqlPatchSafetyError as exc:
             return self._fail(report, str(exc))
         try:
@@ -183,8 +187,12 @@ class PackagePreviewService:
         if result.exit_code not in {0, 1}:
             detail = redact_text(result.stderr.strip().splitlines()[0]) if result.stderr.strip() else "dnf simulation failed"
             return self._fail(report, f"Package simulation failed ({detail})")
-        if result.exit_code == 1 and "operation aborted" not in combined.lower() and "nothing to do" not in combined.lower():
-            return self._fail(report, "DNF simulation did not stop before making changes")
+        if result.exit_code == 1 and not _dnf_simulation_stopped(combined):
+            return self._fail(
+                report,
+                "DNF simulation did not stop before making changes "
+                f"({_first_dnf_detail(result)})",
+            )
 
         changes, summary, problem = parse_dnf_simulation(result.stdout)
         report.changes = changes
@@ -248,6 +256,25 @@ def assess_dnf_changes(
         if expected is None or parsed is None or (parsed.major, parsed.minor) != (expected.major, expected.minor):
             return f"{change.name} would move outside the MySQL 8.4 release series"
     return None
+
+
+def _dnf_simulation_stopped(text: str) -> bool:
+    """True when DNF answered no and did not install packages."""
+    lowered = text.lower()
+    return any(
+        phrase in lowered
+        for phrase in ("operation aborted", "aborted by the user", "nothing to do")
+    )
+
+
+def _first_dnf_detail(result: CommandResult) -> str:
+    from backend.services.mysql_patch.redaction import redact_text
+
+    for line in f"{result.stderr}\n{result.stdout}".splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("="):
+            return redact_text(stripped) or "dnf gave no details"
+    return "dnf gave no details"
 
 
 def parse_dnf_simulation(text: str) -> tuple[list[PackageChange], str | None, str | None]:

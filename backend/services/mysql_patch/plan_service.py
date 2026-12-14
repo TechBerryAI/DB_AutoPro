@@ -160,6 +160,7 @@ class PlanService:
         plan: PatchPlan,
         *,
         backup_path: str | None = None,
+        database: str | None = None,
     ) -> PlanRevalidation:
         """Compare the plan with a fresh simulation. Does not install packages."""
         result = PlanRevalidation(plan_id=plan.plan_id)
@@ -168,7 +169,9 @@ class PlanService:
             result.stop_reason = problem
             return result
 
-        fresh = self._preview.preview(runner, server_id=plan.server_id, backup_path=backup_path)
+        fresh = self._preview.preview(
+            runner, server_id=plan.server_id, backup_path=backup_path, database=database
+        )
         result.commands_run = list(fresh.commands_run)
         if not fresh.accepted:
             result.stop_reason = fresh.stop_reason or "Fresh package preview was not accepted"
@@ -215,6 +218,8 @@ def _privileges(preview: PackagePreviewReport) -> str:
         if item.code == "sudo" and item.status == CheckStatus.PASS:
             if "root" in item.summary.lower():
                 return "Remote user is root"
+            if "saved linux password" in item.summary.lower():
+                return "Saved Linux password is used for sudo and is not shown"
             return "Remote user must have passwordless sudo"
     return "Passwordless sudo or root is required"
 

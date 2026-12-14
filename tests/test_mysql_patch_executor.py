@@ -40,7 +40,7 @@ def test_execute_installs_the_approved_package():
 
     service, _plan, approved = _approved_plan()
     runner, _preview = _accepted()
-    command = apt_install_command(approved.server_package, approved.target_version)
+    command = apt_install_command(approved.server_package, approved.target_version, privilege="root")
     runner.responses[command] = (0, "installed", "")
 
     report = PatchExecutor(plans=service).execute(
@@ -144,8 +144,8 @@ def test_second_job_for_the_same_server_is_rejected_while_the_first_runs():
     release = threading.Event()
 
     class _Gate:
-        def revalidate(self, runner, plan, *, backup_path=None):
-            del runner, backup_path
+        def revalidate(self, runner, plan, *, backup_path=None, database=None):
+            del runner, backup_path, database
             started.set()
             assert release.wait(2)
             return PlanRevalidation(
@@ -195,8 +195,8 @@ def test_observed_install_command_is_not_treated_as_a_clean_dry_run():
     _service, _plan, approved = _approved_plan()
 
     class _Bad:
-        def revalidate(self, runner, plan, *, backup_path=None):
-            del runner, backup_path
+        def revalidate(self, runner, plan, *, backup_path=None, database=None):
+            del runner, backup_path, database
             return PlanRevalidation(
                 plan_id=plan.plan_id,
                 valid=True,

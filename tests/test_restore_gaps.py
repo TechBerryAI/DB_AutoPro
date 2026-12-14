@@ -57,6 +57,8 @@ def test_mongo_specific_db_honors_gzip_checkbox(tmp_path: Path) -> None:
         dump,
     )
     assert "--gzip" in plan.extra_flags
+    assert "--nsInclude=sales.*" in plan.extra_flags
+    assert not any(flag.startswith("--db") for flag in plan.extra_flags)
 
 
 def test_mongo_single_collection_accepts_bson_gz(tmp_path: Path) -> None:

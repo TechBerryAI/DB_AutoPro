@@ -8,6 +8,7 @@ from backend.services.mysql_patch.command_runner import (
     CMD_ID,
     CMD_LOCKS,
     CMD_SUDO_CHECK,
+    CMD_SUDO_STDIN_TRUE,
     MUTATING_MARKERS,
     allowed_commands,
 )
@@ -40,8 +41,8 @@ class _Backups:
         self.state = state
         self.summary = summary
 
-    def assess(self, backup_path: str | None) -> tuple[BackupReadinessState, str]:
-        del backup_path
+    def assess(self, backup_path: str | None, database: str | None = None) -> tuple[BackupReadinessState, str]:
+        del backup_path, database
         return self.state, self.summary
 
 
@@ -144,12 +145,32 @@ def test_missing_sudo_is_reported_without_blocking_read_only_checks():
     runner, report = _run(responses)
 
     sudo = next(item for item in report.checks if item.code == "sudo")
-    assert sudo.status.value == "warning"
-    assert "Passwordless sudo is not available" in sudo.summary
+    assert sudo.status.value == "fail"
+    assert "passwordless sudo is not available" in sudo.summary
     assert "secret" not in sudo.summary
     assert "[REDACTED]" in sudo.summary
     assert CMD_DF in runner.calls
-    assert report.ready_for_plan is True
+    assert report.ready_for_plan is False
+
+
+def test_saved_linux_password_can_run_sudo_without_being_shown():
+    responses = _ready_responses()
+    responses[CMD_ID] = (0, "1000\n", "")
+    responses[CMD_SUDO_CHECK] = (1, "", "sudo: a password is required")
+    responses[CMD_SUDO_STDIN_TRUE] = (0, "", "")
+
+    class _SavedPassword(FakeRunner):
+        def has_privilege_password(self) -> bool:
+            return True
+
+    runner = _SavedPassword(responses)
+    report = _service().precheck(runner, server_id="db-01", backup_path="C:/backup.sql")
+    sudo = next(item for item in report.checks if item.code == "sudo")
+    assert sudo.status.value == "pass"
+    assert "not shown" in sudo.summary
+    assert "password is required" not in sudo.summary
+    assert CMD_SUDO_STDIN_TRUE in runner.calls
+    assert all("sudo -S" not in command or "password" not in command for command in runner.calls)
 
 
 def test_low_disk_fails():
@@ -275,12 +296,27 @@ def test_missing_job_store_is_a_warning_not_a_clean_bill():
 
 def test_local_backup_file_is_readable_but_not_a_proven_restore(tmp_path):
     backup = tmp_path / "employees.sql"
-    backup.write_text("SELECT 1;\n", encoding="utf-8")
+    backup.write_text(
+        "-- MySQL dump 10.13  Distrib 8.4.11\n-- Current Database: `employees`\n",
+        encoding="utf-8",
+    )
 
-    state, summary = LocalBackupReadiness().assess(str(backup))
+    state, summary = LocalBackupReadiness().assess(str(backup), "employees")
 
     assert state == BackupReadinessState.READABLE_UNVERIFIED
-    assert "does not prove" in summary
+    assert "has not been proven" in summary
+
+    notes = tmp_path / "notes.sql"
+    notes.write_text("SELECT 1;\n", encoding="utf-8")
+    notes_state, notes_summary = LocalBackupReadiness().assess(str(notes))
+    assert notes_state == BackupReadinessState.UNREADABLE
+    assert "MySQL dump" in notes_summary
+
+    other = tmp_path / "other.sql"
+    other.write_text("-- MySQL dump 10.13\n-- Current Database: `other`\n", encoding="utf-8")
+    other_state, other_summary = LocalBackupReadiness().assess(str(other), "employees")
+    assert other_state == BackupReadinessState.UNREADABLE
+    assert "employees" in other_summary
 
     empty = tmp_path / "empty.sql"
     empty.write_text("", encoding="utf-8")

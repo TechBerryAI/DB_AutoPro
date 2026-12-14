@@ -18,6 +18,8 @@ from backend.services.mysql_patch.command_runner import (
     CMD_ID,
     CMD_LOCKS,
     CMD_SUDO_CHECK,
+    CMD_SUDO_STDIN_TRUE,
+    runner_has_privilege_password,
     MAX_OUTPUT_CHARS,
     MUTATING_MARKERS,
     CommandResult,
@@ -57,7 +59,9 @@ _REMOTE_SAFETY = ("sudo", "disk", "locks", "pending_packages")
 class BackupAssessor(Protocol):
     """Local backup readability check."""
 
-    def assess(self, backup_path: str | None) -> tuple[BackupReadinessState, str]:
+    def assess(
+        self, backup_path: str | None, database: str | None = None
+    ) -> tuple[BackupReadinessState, str]:
         """Return a readiness state and a summary that must not claim a proven restore."""
 
 
@@ -71,7 +75,7 @@ class JobHistorySource(Protocol):
 class LocalBackupReadiness:
     """Uses BackupService.validate_backup. A readable file is not a proven restore."""
 
-    def assess(self, backup_path: str | None) -> tuple[BackupReadinessState, str]:
+    def assess(self, backup_path: str | None, database: str | None = None) -> tuple[BackupReadinessState, str]:
         if backup_path is None or not str(backup_path).strip():
             return (
                 BackupReadinessState.MISSING,
@@ -93,10 +97,15 @@ class LocalBackupReadiness:
             return BackupReadinessState.UNREADABLE, message
         if not readable:
             return BackupReadinessState.UNREADABLE, "Backup file failed the existing readability check"
+        from backend.services.mysql_patch.remote_backup import mysql_dump_issue, read_local_dump_prefix
+
+        issue = mysql_dump_issue(read_local_dump_prefix(str(backup_path).strip()), database)
+        if issue:
+            return BackupReadinessState.UNREADABLE, issue
         return (
             BackupReadinessState.READABLE_UNVERIFIED,
-            "Backup file passed the existing readability check. "
-            "This does not prove the backup can be restored.",
+            "This file looks like a MySQL dump for the selected server. "
+            "A restore has not been proven.",
         )
 
 
@@ -108,7 +117,8 @@ class PreparedBackupReadiness:
         self.state = state
         self.summary = summary
 
-    def assess(self, backup_path: str | None) -> tuple[BackupReadinessState, str]:
+    def assess(self, backup_path: str | None, database: str | None = None) -> tuple[BackupReadinessState, str]:
+        del database
         if str(backup_path or "").strip() != self.path:
             return (
                 BackupReadinessState.UNREADABLE,
@@ -149,6 +159,7 @@ class PrecheckService:
         *,
         server_id: str,
         backup_path: str | None = None,
+        database: str | None = None,
     ) -> PrecheckReport:
         """Fail closed. Does not change the remote server."""
         discovery = self._discovery.discover(runner, server_id=server_id)
@@ -204,7 +215,7 @@ class PrecheckService:
                         )
                     )
 
-        self._backup_check(checks, report, backup_path)
+        self._backup_check(checks, report, backup_path, database)
         self._job_check(checks, discovery.server_id)
         self._finish(report, checks)
         return report
@@ -237,21 +248,42 @@ class PrecheckService:
                 )
             else:
                 sudo = self._run(runner, report, CMD_SUDO_CHECK)
-                if sudo.exit_code != 0:
-                    detail = redact_text(sudo.stderr.strip()) or "passwordless sudo was refused"
-                    checks.append(
-                        DiscoveryCheck(
-                            code="sudo",
-                            status=CheckStatus.WARNING,
-                            summary=f"Passwordless sudo is not available ({detail})",
-                        )
-                    )
-                else:
+                if sudo.exit_code == 0:
                     checks.append(
                         DiscoveryCheck(
                             code="sudo",
                             status=CheckStatus.PASS,
                             summary="Passwordless sudo is available",
+                        )
+                    )
+                elif runner_has_privilege_password(runner):
+                    checked = self._run(runner, report, CMD_SUDO_STDIN_TRUE)
+                    if checked.exit_code == 0:
+                        checks.append(
+                            DiscoveryCheck(
+                                code="sudo",
+                                status=CheckStatus.PASS,
+                                summary="Saved Linux password can run sudo. The password is not shown.",
+                            )
+                        )
+                    else:
+                        checks.append(
+                            DiscoveryCheck(
+                                code="sudo",
+                                status=CheckStatus.FAIL,
+                                summary="Saved Linux password was rejected by sudo. The password is not shown.",
+                            )
+                        )
+                else:
+                    detail = redact_text(sudo.stderr.strip()) or "passwordless sudo was refused"
+                    checks.append(
+                        DiscoveryCheck(
+                            code="sudo",
+                            status=CheckStatus.FAIL,
+                            summary=(
+                                "Linux user is not root and passwordless sudo is not available "
+                                f"({detail}). Save the Linux password or use root."
+                            ),
                         )
                     )
 
@@ -366,8 +398,9 @@ class PrecheckService:
         checks: list[DiscoveryCheck],
         report: PrecheckReport,
         backup_path: str | None,
+        database: str | None = None,
     ) -> None:
-        state, summary = self._backups.assess(backup_path)
+        state, summary = self._backups.assess(backup_path, database)
         report.backup_state = state
         report.recovery_proven = False
         if state == BackupReadinessState.READABLE_UNVERIFIED:
