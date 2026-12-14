@@ -17,7 +17,7 @@ from desktop.theme import (
     save_last_username,
 )
 from desktop.win_widgets import win_button, win_check, win_entry, win_page_header
-from desktop.window_icon import prepare_ctk_shutdown, schedule_window_icon
+from desktop.window_icon import is_tk_shutdown_noise, prepare_ctk_shutdown, schedule_window_icon
 
 BODY_PAD_X = 16
 BODY_PAD_Y = 12
@@ -475,9 +475,18 @@ class AuthDialog(ctk.CTk):
         save_last_credentials(username, password)
         self._show_registration_success(full_name, username)
 
+    def report_callback_exception(self, exc, val, tb) -> None:  # noqa: ANN001
+        if is_tk_shutdown_noise(val):
+            return
+        super().report_callback_exception(exc, val, tb)
+
     def destroy(self) -> None:
         prepare_ctk_shutdown(self)
-        super().destroy()
+        try:
+            super().destroy()
+        except Exception as exc:
+            if not is_tk_shutdown_noise(exc):
+                raise
 
     def _on_close(self) -> None:
         self.session = None
@@ -485,7 +494,11 @@ class AuthDialog(ctk.CTk):
             self.quit()
         except Exception:
             pass
-        self.destroy()
+        try:
+            self.destroy()
+        except Exception as exc:
+            if not is_tk_shutdown_noise(exc):
+                raise
 
     @staticmethod
     def show() -> EmployeeSession | None:

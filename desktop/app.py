@@ -16,7 +16,7 @@ from desktop.execution_log import ExecutionLogPanel, ExecutionLogStore
 from desktop.lucide_icons import lucide_ctk_image
 from desktop.shell_header import ShellHeader, display_name, initials, role_label
 from desktop.status_footer import StatusFooterBar
-from desktop.window_icon import prepare_ctk_shutdown, schedule_window_icon
+from desktop.window_icon import is_tk_shutdown_noise, prepare_ctk_shutdown, schedule_window_icon
 from desktop.theme import (
     CONTENT_BOTTOM_INSET,
     ThemeManager,
@@ -1930,6 +1930,12 @@ class DatabaseAutomationApp(ctk.CTk):
             on_confirm=self._do_sign_out,
         )
 
+    def report_callback_exception(self, exc, val, tb) -> None:  # noqa: ANN001
+        """Do not dump Tcl destroy races to the console when the window is closing."""
+        if getattr(self, "_shutting_down", False) or is_tk_shutdown_noise(val):
+            return
+        super().report_callback_exception(exc, val, tb)
+
     def _on_window_close(self) -> None:
         """Title-bar Close (X) shuts the app down. Sign Out still returns to login."""
         if getattr(self, "_shutting_down", False):
@@ -1942,11 +1948,19 @@ class DatabaseAutomationApp(ctk.CTk):
             self.quit()
         except Exception:
             pass
-        self.destroy()
+        try:
+            self.destroy()
+        except Exception as exc:
+            if not is_tk_shutdown_noise(exc):
+                raise
 
     def destroy(self) -> None:
         prepare_ctk_shutdown(self)
-        super().destroy()
+        try:
+            super().destroy()
+        except Exception as exc:
+            if not is_tk_shutdown_noise(exc):
+                raise
 
     def _do_sign_out(self) -> None:
         """Hide immediately. Destroying this window inside the button click redraws the open page first."""
@@ -1967,7 +1981,11 @@ class DatabaseAutomationApp(ctk.CTk):
 
     def _finish_sign_out(self) -> None:
         close_ssh_tunnel()
-        self.destroy()
+        try:
+            self.destroy()
+        except Exception as exc:
+            if not is_tk_shutdown_noise(exc):
+                raise
 
     def _toggle_theme(self) -> None:
         """Queue the switch off the button event — sync destroy freezes CTk on Windows."""
