@@ -163,14 +163,14 @@ def test_host_key_failure_is_not_rewritten() -> None:
 
 def test_validation_reads_only_a_bounded_prefix() -> None:
     folder = "/home/user/db_autopro_backups"
-    payload = b"A" * (READ_LIMIT_BYTES + 5000)
+    payload = b"-- MySQL dump 10.13 Distrib 8.4\n" + b"A" * (READ_LIMIT_BYTES + 5000)
     attr = _regular("employees.sql", len(payload), 20)
     sftp = _Sftp({folder: [attr]}, {f"{folder}/employees.sql": (attr, payload)})
     check = _browser(sftp).validate_file({}, folder, "employees.sql")
     assert check.state == BackupReadinessState.READABLE_UNVERIFIED
     assert check.bytes_read == READ_LIMIT_BYTES
     assert sftp.reads[0].limit == READ_LIMIT_BYTES
-    assert "does not" in check.summary.lower() or "not a proven restore" in check.summary.lower()
+    assert "mysql dump" in check.summary.lower()
     assert "separate restore test" in check.summary
 
 

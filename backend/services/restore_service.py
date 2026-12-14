@@ -129,10 +129,6 @@ def _resolve_restore_ssh(request: RestoreRequest) -> dict:
 
 def _apply_mongorestore_plan(cmd: list[str], plan: MongorestorePlan) -> None:
     cmd.extend(plan.extra_flags)
-    if plan.database:
-        cmd.extend(["--db", plan.database])
-    if plan.collection:
-        cmd.extend(["--collection", plan.collection])
     if plan.source_path and not plan.uses_archive_flags:
         cmd.append(plan.source_path)
 
@@ -673,6 +669,11 @@ class RestoreService:
         progress_callback: Callable[[float, str], None] | None,
     ) -> None:
         conn = resolve_connection(request.profile)
+        if progress_callback:
+            progress_callback(0.05, "Checking the MongoDB connection...")
+        from backend.services.backup_service import _require_mongo_connection
+
+        _require_mongo_connection(conn, RestoreError)
         remote_path = _is_remote_path(request.backup_path)
         server_restore = _uses_server_restore(request) or request.use_remote_exec or remote_path
 
@@ -710,20 +711,42 @@ class RestoreService:
             raise _cli_not_found_error("mongorestore", str(exc)) from exc
         cmd = [
             mongorestore_bin,
-            "--host", conn.host,
-            "--port", str(conn.port),
-            "--username", conn.username,
-            "--password", conn.password,
-            "--authenticationDatabase", str(auth_db),
+            "--config",
+            "",
+            "--host",
+            conn.host,
+            "--port",
+            str(conn.port),
+            "--username",
+            conn.username,
+            "--authenticationDatabase",
+            str(auth_db),
         ]
         _apply_mongorestore_plan(cmd, plan)
+        config_path: Path | None = None
         try:
+            from backend.services.backup_service import _write_local_mongo_config
+            from backend.services.ssh_client import mongorestore_outcome_error, redact_secret
+
+            config_path = _write_local_mongo_config(conn, str(auth_db))
+            cmd[2] = str(config_path)
             result = subprocess.run(cmd, capture_output=True, text=True)
         except FileNotFoundError as exc:
             raise _cli_not_found_error("mongorestore") from exc
+        finally:
+            if config_path is not None:
+                config_path.unlink(missing_ok=True)
+        detail = redact_secret(
+            result.stderr.strip() or result.stdout.strip() or "unknown error",
+            conn.password,
+        )
         if result.returncode != 0:
-            detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
             raise RestoreError(f"mongorestore failed: {detail}")
+        outcome = mongorestore_outcome_error(result.stdout, result.stderr)
+        if outcome:
+            raise RestoreError(f"mongorestore failed: {redact_secret(outcome, conn.password)}")
+        if progress_callback:
+            progress_callback(1.0, "Restore verified")
 
     def _restore_mongodb_via_ssh(
         self,
@@ -736,6 +759,10 @@ class RestoreService:
     ) -> None:
         from backend.services.ssh_client import (
             build_mongorestore_remote_command,
+            install_remote_mongo_config,
+            mongorestore_outcome_error,
+            redact_secret,
+            remote_dump_contains_backup_files,
             resolve_remote_mongo_endpoint,
             remove_remote_path,
             resolve_remote_mongorestore_path,
@@ -809,28 +836,55 @@ class RestoreService:
         if progress_callback:
             progress_callback(0.6, f"Running mongorestore ({mongorestore_path})...")
 
-        remote_cmd = build_mongorestore_remote_command(
-            mongorestore_path=mongorestore_path,
-            mongo_host=mongo_host,
-            mongo_port=mongo_port,
-            username=conn.username,
-            password=conn.password,
-            auth_database=str(auth_db),
-            input_dir=restore_input,
-            database=plan.database,
-            collection=plan.collection,
-            drop_existing=False,
-            extra_args=remote_extra_args or None,
-        )
-        exit_code, stdout, stderr = run_ssh_command(
-            ssh_host=ssh["ssh_host"],
-            fallback_host=ssh["fallback_host"],
-            ssh_port=ssh["ssh_port"],
-            username=ssh["username"],
-            password=ssh["password"],
-            command=remote_cmd,
-            timeout=1800,
-        )
+        if not remote_dump_contains_backup_files(ssh, restore_input):
+            raise RestoreError(
+                f"No backup data found under {restore_input}. "
+                "Select the timestamped mongodump folder that contains .bson files, "
+                "not the MongoDB install directory."
+            )
+
+        config_path = ""
+        exit_code = 1
+        stdout = ""
+        stderr = ""
+        try:
+            config_path = install_remote_mongo_config(
+                ssh,
+                host=mongo_host,
+                port=mongo_port,
+                username=conn.username,
+                password=conn.password,
+                auth_database=str(auth_db),
+            )
+            remote_cmd = build_mongorestore_remote_command(
+                mongorestore_path=mongorestore_path,
+                mongo_host=mongo_host,
+                mongo_port=mongo_port,
+                username=conn.username,
+                password=conn.password,
+                auth_database=str(auth_db),
+                input_dir=restore_input,
+                database=plan.database,
+                collection=plan.collection,
+                drop_existing=bool(request.drop_existing),
+                extra_args=remote_extra_args or None,
+                config_path=config_path,
+            )
+            exit_code, stdout, stderr = run_ssh_command(
+                ssh_host=ssh["ssh_host"],
+                fallback_host=ssh["fallback_host"],
+                ssh_port=ssh["ssh_port"],
+                username=ssh["username"],
+                password=ssh["password"],
+                command=remote_cmd,
+                timeout=1800,
+            )
+        finally:
+            if config_path:
+                try:
+                    remove_remote_path(ssh, config_path)
+                except RuntimeError:
+                    logger.warning("Could not remove MongoDB tool settings file")
 
         if staging_dir:
             try:
@@ -838,9 +892,16 @@ class RestoreService:
             except RuntimeError:
                 logger.warning("Could not remove remote staging folder: %s", staging_dir)
 
+        detail = redact_secret(stderr.strip() or stdout.strip() or "unknown error", conn.password)
         if exit_code != 0:
-            detail = stderr.strip() or stdout.strip() or "unknown error"
             raise RestoreError(f"Remote mongorestore failed: {detail}")
+        outcome = mongorestore_outcome_error(stdout, stderr)
+        if outcome:
+            raise RestoreError(
+                f"Remote mongorestore failed: {redact_secret(outcome, conn.password)}"
+            )
+        if progress_callback:
+            progress_callback(1.0, "Restore verified")
 
     def _restore_mssql_native(
         self,

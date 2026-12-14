@@ -165,3 +165,95 @@ def test_backup_view_uses_parent_folder_when_file_selected():
         == "/mnt/backup"
     )
     assert BackupView._remote_backup_folder("/data/my_backups") == "/data/my_backups"
+
+
+_SSH = {
+    "ssh_host": "192.168.1.73",
+    "fallback_host": "192.168.1.73",
+    "ssh_port": 22,
+    "username": "mongodb",
+    "password": "linux-secret",
+}
+
+
+def test_prepare_uses_the_ssh_user_when_the_folder_is_writable(monkeypatch):
+    from backend.services import ssh_client
+
+    calls: list[str] = []
+
+    def fake_run(*, command: str, timeout: int = 60, stdin_text=None, **kwargs):
+        del timeout, kwargs
+        calls.append(command)
+        assert stdin_text is None
+        if command.startswith("mkdir -p --"):
+            return 0, "ok", ""
+        raise AssertionError(command)
+
+    monkeypatch.setattr(ssh_client, "run_ssh_command", fake_run)
+    path = ssh_client.prepare_remote_output_dir(
+        _SSH, "/riya/standalone/whole_backup_20261210"
+    )
+    assert path == "/riya/standalone/whole_backup_20261210"
+    assert len(calls) == 1
+    assert "sudo" not in calls[0]
+
+
+def test_prepare_creates_only_the_backup_folder_with_sudo(monkeypatch):
+    from backend.services import ssh_client
+
+    calls: list[str] = []
+
+    def fake_run(*, command: str, timeout: int = 60, stdin_text=None, **kwargs):
+        del timeout, kwargs, stdin_text
+        calls.append(command)
+        if command.startswith("mkdir -p --"):
+            return 1, "", "Permission denied"
+        if command.startswith("sudo -n "):
+            return 0, "ok", ""
+        raise AssertionError(command)
+
+    monkeypatch.setattr(ssh_client, "run_ssh_command", fake_run)
+    child = "/riya/standalone/whole_backup_20261210"
+    assert ssh_client.prepare_remote_output_dir(_SSH, child) == child
+    sudo = calls[-1]
+    assert "sudo -n " in sudo
+    assert child in sudo
+    assert f"chown -- mongodb {child}" in sudo
+    assert "chmod" not in sudo
+    assert "linux-secret" not in sudo
+
+
+def test_prepare_sends_the_linux_password_only_on_stdin(monkeypatch):
+    from backend.services import ssh_client
+
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_run(*, command: str, timeout: int = 60, stdin_text=None, **kwargs):
+        del timeout, kwargs
+        seen.append((command, stdin_text))
+        if command.startswith("sudo -S "):
+            return 0, "ok", ""
+        return 1, "", "a password is required"
+
+    monkeypatch.setattr(ssh_client, "run_ssh_command", fake_run)
+    child = "/riya/standalone/whole_backup_20261210"
+    assert ssh_client.prepare_remote_output_dir(_SSH, child) == child
+    command, stdin_text = seen[-1]
+    assert command.startswith("sudo -S -p '' ")
+    assert "linux-secret" not in command
+    assert stdin_text == "linux-secret\n"
+    assert child in command
+
+
+def test_prepare_hides_the_password_when_sudo_fails(monkeypatch):
+    from backend.services import ssh_client
+
+    def fake_run(*, command: str, timeout: int = 60, stdin_text=None, **kwargs):
+        del timeout, kwargs, stdin_text
+        return 1, "", "sudo: linux-secret is not accepted"
+
+    monkeypatch.setattr(ssh_client, "run_ssh_command", fake_run)
+    with pytest.raises(RuntimeError, match="REDACTED") as raised:
+        ssh_client.prepare_remote_output_dir(_SSH, "/riya/standalone/whole_backup_20261210")
+    assert "linux-secret" not in str(raised.value)
+    assert "parent folder was not changed" in str(raised.value)

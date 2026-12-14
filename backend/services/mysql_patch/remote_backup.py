@@ -6,7 +6,10 @@ or treat a readable file as a proven restore.
 
 from __future__ import annotations
 
+import gzip
+import re
 import stat
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,10 +22,54 @@ DEFAULT_REMOTE_BACKUP_DIR = "/home/user/db_autopro_backups"
 READ_LIMIT_BYTES = 4096
 
 _NOT_A_RESTORE = (
-    "The first bytes were read from the remote file. "
-    "A file that exists and is non-empty is not a proven restore. "
+    "This file looks like a MySQL dump. "
     "A separate restore test, or another approved recovery-readiness process, is still required."
 )
+_DUMP_PREFIX = 262_144
+
+
+def read_local_dump_prefix(path: str) -> bytes:
+    """Read the start of a local backup. A gzip file is inflated only far enough to see the header."""
+    from pathlib import Path
+
+    file_path = Path(path)
+    if file_path.suffix.lower() == ".gz":
+        try:
+            with gzip.open(file_path, "rb") as handle:
+                return bytes(handle.read(_DUMP_PREFIX))
+        except Exception:
+            return b""
+    try:
+        with file_path.open("rb") as handle:
+            return bytes(handle.read(_DUMP_PREFIX))
+    except Exception:
+        return b""
+
+
+def _dump_text(sample: bytes) -> str | None:
+    raw = bytes(sample or b"")
+    if not raw:
+        return None
+    if raw.startswith(b"\x1f\x8b"):
+        try:
+            raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, _DUMP_PREFIX)
+        except Exception:
+            return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def mysql_dump_issue(sample: bytes, database: str | None = None) -> str | None:
+    """Return why these bytes are not a MySQL dump for the selected database."""
+    text = _dump_text(sample)
+    if not text:
+        return "This file does not look like a MySQL dump. Restore has not been tried."
+    head = text[:800].lower()
+    if "-- mysql dump" not in head and "-- mariadb dump" not in head:
+        return "This file does not start like a MySQL dump. Restore has not been tried."
+    name = (database or "").strip()
+    if name and re.fullmatch(r"[A-Za-z0-9_]{1,64}", name) and f"`{name}`" not in text:
+        return f"This MySQL dump does not mention database {name}. Restore has not been tried."
+    return None
 
 
 class RemoteBackupError(Exception):
@@ -171,7 +218,9 @@ class RemoteBackupBrowser:
         files.sort(key=lambda item: item.name.lower())
         return files
 
-    def validate_file(self, ssh: dict, directory: str, name: str) -> RemoteBackupCheck:
+    def validate_file(
+        self, ssh: dict, directory: str, name: str, database: str | None = None
+    ) -> RemoteBackupCheck:
         """Stat the file and read at most READ_LIMIT_BYTES. Do not download the file."""
         path = file_inside_directory(directory, name)
         try:
@@ -217,6 +266,14 @@ class RemoteBackupBrowser:
                     "The remote gzip file does not start with a gzip header. "
                     "This limited read does not prove the backup can be restored."
                 ),
+                bytes_read=len(chunk),
+            )
+        issue = mysql_dump_issue(chunk, database)
+        if issue:
+            return RemoteBackupCheck(
+                path=path,
+                state=BackupReadinessState.UNREADABLE,
+                summary=issue,
                 bytes_read=len(chunk),
             )
         return RemoteBackupCheck(

@@ -26,6 +26,7 @@ CMD_SERVICE_MYSQL = "systemctl is-active mysql"
 CMD_SERVICE_MYSQLD = "systemctl is-active mysqld"
 CMD_ID = "id -u"
 CMD_SUDO_CHECK = "sudo -n true"
+CMD_SUDO_STDIN_TRUE = "sudo -S -p '' true"
 CMD_DF = "df -P -B1 / /var /var/cache/apt"
 CMD_DF_DNF = "df -P -B1 / /var /var/cache/dnf"
 CMD_DNF = "command -v dnf"
@@ -51,6 +52,7 @@ CMD_DNF_LOCKS = (
 CMD_DNF_UPGRADE_ASSUMENO = (
     "dnf upgrade --assumeno --cacheonly mysql8.4 mysql8.4-common mysql8.4-errmsg mysql8.4-server"
 )
+DNF_PACKAGE_NAMES = ("mysql8.4", "mysql8.4-common", "mysql8.4-errmsg", "mysql8.4-server")
 CMD_DPKG_AUDIT = "dpkg --audit"
 CMD_LOCKS = (
     "sh -c 'for f in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock "
@@ -96,14 +98,21 @@ _SIMULATE = re.compile(
     r"(mysql-server|mysql-server-8\.0|mysql-server-8\.4)="
     r"([0-9][A-Za-z0-9.+:~-]*)$"
 )
-_INSTALL = re.compile(
-    r"^sudo -n apt-get -y --no-install-recommends install "
+_EVR = r"[0-9][A-Za-z0-9.+:~-]*"
+_DNF_PINNED = (
+    rf"mysql8\.4-(?P<v>{_EVR}) mysql8\.4-common-(?P=v) "
+    rf"mysql8\.4-errmsg-(?P=v) mysql8\.4-server-(?P=v)"
+)
+_DNF_SIMULATE = re.compile(
+    rf"^(?:sudo -n |sudo -S -p '' )?dnf upgrade --assumeno {_DNF_PINNED}$"
+)
+_DNF_INSTALL = re.compile(rf"^sudo -n dnf upgrade -y {_DNF_PINNED}$")
+_DNF_INSTALL_STDIN = re.compile(rf"^sudo -S -p '' dnf upgrade -y {_DNF_PINNED}$")
+_DNF_INSTALL_ROOT = re.compile(rf"^dnf upgrade -y {_DNF_PINNED}$")
+_APT_INSTALL = re.compile(
+    r"^(?P<prefix>sudo -n |sudo -S -p '' |)apt-get -y --no-install-recommends install "
     r"(mysql-server|mysql-server-8\.0|mysql-server-8\.4)="
     r"([0-9][A-Za-z0-9.+:~-]*)$"
-)
-_DNF_SIMULATE = re.compile(re.escape(CMD_DNF_UPGRADE_ASSUMENO))
-_DNF_INSTALL = re.compile(
-    r"^sudo -n dnf upgrade -y mysql8\.4 mysql8\.4-common mysql8\.4-errmsg mysql8\.4-server$"
 )
 _DNF_HISTORY_INFO = re.compile(r"^dnf history info [1-9][0-9]{0,8}$")
 
@@ -138,34 +147,59 @@ def dnf_history_info_command(transaction_id: int) -> str:
     return command
 
 
-def dnf_upgrade_assumeno_command() -> str:
-    """Return the only DNF simulation. The package set cannot be widened."""
-    command = CMD_DNF_UPGRADE_ASSUMENO
+def _checked_version(version: str) -> str:
+    if not version or _VERSION.fullmatch(version) is None:
+        raise MysqlPatchSafetyError("Package version is not safe to place in a command")
+    return version
+
+
+def _dnf_specs(version: str) -> str:
+    pinned = _checked_version(version)
+    return " ".join(f"{name}-{pinned}" for name in DNF_PACKAGE_NAMES)
+
+
+def _privilege_prefix(privilege: str) -> str:
+    if privilege == "root":
+        return ""
+    if privilege == "sudo-n":
+        return "sudo -n "
+    if privilege == "sudo-s":
+        return "sudo -S -p '' "
+    raise MysqlPatchSafetyError("Install privilege is not supported")
+
+
+def dnf_upgrade_assumeno_command(version: str, *, privilege: str = "root") -> str:
+    """Return the only DNF simulation for the approved EVR. ``--assumeno`` stops before install."""
+    command = f"{_privilege_prefix(privilege)}dnf upgrade --assumeno {_dnf_specs(version)}"
     if _DNF_SIMULATE.fullmatch(command) is None or "-y" in command or "--assumeyes" in command:
         raise MysqlPatchSafetyError("DNF simulation command failed its own safety check")
     return command
 
 
-def apt_install_command(package: str, version: str) -> str:
+def apt_install_command(package: str, version: str, *, privilege: str = "sudo-n") -> str:
     """Install one allowlisted MySQL server package at the approved version.
 
-    ``sudo -n`` refuses to prompt. The package and version are the only variable
-    parts, and both are checked before the command is returned.
+    The Linux password is never placed in the command. ``sudo -S`` reads it from
+    the runner, and ``sudo -n`` refuses to prompt.
     """
     if package not in POLICY_PACKAGES:
         raise MysqlPatchSafetyError(f"Package is not allowlisted for installation: {package}")
-    if not version or _VERSION.fullmatch(version) is None:
-        raise MysqlPatchSafetyError("Package version is not safe to place in a command")
-    command = f"sudo -n apt-get -y --no-install-recommends install {package}={version}"
-    if _INSTALL.fullmatch(command) is None:
+    command = (
+        f"{_privilege_prefix(privilege)}apt-get -y --no-install-recommends install "
+        f"{package}={_checked_version(version)}"
+    )
+    if _APT_INSTALL.fullmatch(command) is None:
         raise MysqlPatchSafetyError("Install command failed its own safety check")
     return command
 
 
-def dnf_upgrade_yes_command() -> str:
-    """Install the fixed CentOS MySQL 8.4 package set. The set cannot be widened."""
-    command = "sudo -n dnf upgrade -y mysql8.4 mysql8.4-common mysql8.4-errmsg mysql8.4-server"
-    if _DNF_INSTALL.fullmatch(command) is None:
+def dnf_upgrade_yes_command(version: str, *, privilege: str = "sudo-n") -> str:
+    """Install the CentOS MySQL 8.4 package set at one approved EVR."""
+    command = f"{_privilege_prefix(privilege)}dnf upgrade -y {_dnf_specs(version)}"
+    if not any(
+        pattern.fullmatch(command) is not None
+        for pattern in (_DNF_INSTALL, _DNF_INSTALL_STDIN, _DNF_INSTALL_ROOT)
+    ):
         raise MysqlPatchSafetyError("DNF install command failed its own safety check")
     return command
 
@@ -174,7 +208,45 @@ def is_install_command(command: str) -> bool:
     """True only for one exact approved install command."""
     if any(token in command for token in ("\n", "\r", ";", "&&", "|", "`", "$")):
         return False
-    return _INSTALL.fullmatch(command) is not None or _DNF_INSTALL.fullmatch(command) is not None
+    return any(
+        pattern.fullmatch(command) is not None
+        for pattern in (_APT_INSTALL, _DNF_INSTALL, _DNF_INSTALL_STDIN, _DNF_INSTALL_ROOT)
+    )
+
+
+def _hide_secret(text: str, secret: str) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def runner_has_privilege_password(runner: object) -> bool:
+    """True when the runner can supply a saved Linux password without returning it."""
+    probe = getattr(runner, "has_privilege_password", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(probe())
+    except Exception:
+        return False
+
+
+def resolve_privilege(runner: CommandRunner) -> str:
+    """Choose root, passwordless sudo, or sudo with the saved password."""
+    identity = runner.run(CMD_ID, timeout=20)
+    if identity.exit_code == 0 and identity.stdout.strip() == "0":
+        return "root"
+    sudo = runner.run(CMD_SUDO_CHECK, timeout=20)
+    if sudo.exit_code == 0:
+        return "sudo-n"
+    if runner_has_privilege_password(runner):
+        checked = runner.run(CMD_SUDO_STDIN_TRUE, timeout=20)
+        if checked.exit_code == 0:
+            return "sudo-s"
+    raise MysqlPatchSafetyError(
+        "Linux user cannot run sudo. Save the Linux password or use root. "
+        "Package installation was not started."
+    )
 
 
 def apt_simulate_command(package: str, version: str) -> str:
@@ -221,6 +293,7 @@ def allowed_commands() -> frozenset[str]:
             CMD_SERVICE_MYSQLD,
             CMD_ID,
             CMD_SUDO_CHECK,
+            CMD_SUDO_STDIN_TRUE,
             CMD_DF,
             CMD_DF_DNF,
             CMD_DNF,
@@ -232,7 +305,6 @@ def allowed_commands() -> frozenset[str]:
             CMD_DNF_CHECK,
             CMD_MACHINE_ID,
             CMD_DNF_LOCKS,
-            CMD_DNF_UPGRADE_ASSUMENO,
             CMD_DPKG_AUDIT,
             CMD_LOCKS,
             *policy,
@@ -272,6 +344,11 @@ class SshCommandRunner:
         self.fallback_host = fallback_host or host
         self.host_key_verified = False
 
+    def has_privilege_password(self) -> bool:
+        """True when a saved Linux password can be sent to sudo on stdin."""
+        secret = self._password or ""
+        return bool(secret) and "\n" not in secret and "\r" not in secret
+
     def __repr__(self) -> str:
         return (
             f"SshCommandRunner(host={self.host!r}, port={self.port}, username={self.username!r})"
@@ -283,6 +360,11 @@ class SshCommandRunner:
         lowered = command.lower()
         if not is_install_command(command) and any(marker in lowered for marker in MUTATING_MARKERS):
             raise MysqlPatchSafetyError("Remote command is not read-only")
+        stdin_text = None
+        if command == CMD_SUDO_STDIN_TRUE or command.startswith("sudo -S -p '' "):
+            if not self.has_privilege_password():
+                raise MysqlPatchSafetyError("sudo needs the saved Linux password")
+            stdin_text = f"{self._password}\n"
 
         from backend.services.ssh_client import run_ssh_command
 
@@ -294,7 +376,10 @@ class SshCommandRunner:
             password=self._password,
             command=command,
             timeout=timeout,
+            stdin_text=stdin_text,
         )
+        stdout = _hide_secret(stdout, self._password)
+        stderr = _hide_secret(stderr, self._password)
         if len(stdout) > MAX_OUTPUT_CHARS or len(stderr) > MAX_OUTPUT_CHARS:
             if len(stdout) > MAX_OUTPUT_CHARS and len(stderr) > MAX_OUTPUT_CHARS:
                 stream = "stdout and stderr"

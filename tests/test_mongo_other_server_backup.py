@@ -92,13 +92,21 @@ def test_other_server_runs_mongodump_on_db_host_then_copies(monkeypatch, tmp_pat
         lambda ssh, preferred=None, allow_fallback=True: "/mnt",
     )
     monkeypatch.setattr(
+        "backend.services.ssh_client.prepare_remote_output_dir",
+        lambda ssh, path: path,
+    )
+    monkeypatch.setattr(
         "backend.services.ssh_client.flatten_remote_mongodump_output",
         lambda *_args, **_kwargs: None,
     )
 
     def fake_run_ssh(**kwargs):
-        dump_cmds.append(kwargs.get("command", ""))
-        assert kwargs["ssh_host"] == "192.168.1.73"
+        command = kwargs.get("command", "")
+        dump_cmds.append(command)
+        if "find " not in command:
+            assert kwargs["ssh_host"] == "192.168.1.73"
+        if "find " in command:
+            return 0, "/tmp/mongo_backup_x/amazon_db/users.bson\n", ""
         return 0, "", ""
 
     monkeypatch.setattr("backend.services.ssh_client.run_ssh_command", fake_run_ssh)
@@ -141,8 +149,10 @@ def test_other_server_runs_mongodump_on_db_host_then_copies(monkeypatch, tmp_pat
 
     result = BackupService()._backup_mongodb_remote(request, _conn(), None)
     assert str(result).startswith("/mnt/mongo_backup_")
-    assert dump_cmds and "mongodump" in dump_cmds[0]
-    assert "/tmp/" in dump_cmds[0]
+    dump_cmd = next(cmd for cmd in dump_cmds if "mongodump" in cmd)
+    assert "/tmp/" in dump_cmd
+    assert "mongo-secret" not in dump_cmd
+    assert "--config" in dump_cmd
     assert downloads and downloads[0][0] == "192.168.1.73"
     assert uploads and uploads[0][0] == "192.168.1.159"
     assert removed and removed[0].startswith("/tmp/")
@@ -181,12 +191,20 @@ def test_other_server_falls_back_to_destination_when_db_host_missing_tools(
         lambda ssh, preferred=None, allow_fallback=True: "/mnt",
     )
     monkeypatch.setattr(
+        "backend.services.ssh_client.prepare_remote_output_dir",
+        lambda ssh, path: path,
+    )
+    monkeypatch.setattr(
         "backend.services.ssh_client.flatten_remote_mongodump_output",
         lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
         "backend.services.ssh_client.run_ssh_command",
-        lambda **kwargs: (0, "", ""),
+        lambda **kwargs: (
+            0,
+            "/tmp/mongo_backup_x/amazon_db/users.bson\n" if "find " in kwargs.get("command", "") else "",
+            "",
+        ),
     )
     monkeypatch.setattr(
         "backend.services.ssh_client.download_remote_directory",
@@ -213,3 +231,77 @@ def test_other_server_falls_back_to_destination_when_db_host_missing_tools(
 
     BackupService()._backup_mongodb_remote(request, _conn(), None)
     assert used_hosts == ["192.168.1.73", "192.168.1.159"]
+
+
+def test_unwritable_linux_folder_still_receives_the_backup(monkeypatch) -> None:
+    commands: list[str] = []
+    prepared: list[str] = []
+
+    monkeypatch.setattr(
+        "backend.services.ssh_client.ssh_options_for_backup",
+        lambda request, conn: dict(CONN_SSH),
+    )
+    monkeypatch.setattr(
+        "backend.services.ssh_client.ssh_options_from_connection",
+        lambda conn: dict(CONN_SSH),
+    )
+    monkeypatch.setattr(
+        "backend.services.ssh_client.resolve_remote_mongodump_path",
+        lambda ssh, preferred=None: "/usr/bin/mongodump",
+    )
+    monkeypatch.setattr(
+        "backend.services.ssh_client.resolve_remote_mongo_endpoint",
+        lambda conn, ssh, prefer_loopback=False: ("127.0.0.1", 27018),
+    )
+    monkeypatch.setattr(
+        "backend.services.ssh_client.ensure_remote_backup_dir",
+        lambda ssh, preferred=None, allow_fallback=True: (_ for _ in ()).throw(
+            RuntimeError(
+                "Could not create or write to your selected folder '/riya/standalone' "
+                "on the Linux server (exit 1)."
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "backend.services.ssh_client.remote_directory_exists",
+        lambda ssh, path: path == "/riya/standalone",
+    )
+
+    def fake_prepare(ssh, path):
+        prepared.append(path)
+        assert ssh["username"] == "mongodb"
+        return path
+
+    monkeypatch.setattr("backend.services.ssh_client.prepare_remote_output_dir", fake_prepare)
+    monkeypatch.setattr(
+        "backend.services.ssh_client.flatten_remote_mongodump_output",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "backend.services.ssh_client.run_ssh_command",
+        lambda **kwargs: commands.append(kwargs["command"])
+        or (
+            0,
+            "/riya/standalone/backups/whole_backup_x/admin/users.bson\n"
+            if "find " in kwargs.get("command", "")
+            else "",
+            "",
+        ),
+    )
+
+    request = BackupRequest(
+        profile="Mongodb_Test1",
+        db_type=DatabaseType.MONGODB,
+        method=BackupMethod.MONGODUMP,
+        backup_mode=BackupMode.FULL,
+        database="admin",
+        backup_source=BackupSourceType.CONNECTED_SERVER,
+        use_remote_exec=True,
+        remote_output_dir="/riya/standalone",
+        backup_folder_name="whole_backup",
+    )
+
+    result = BackupService()._backup_mongodb_remote(request, _conn(), None)
+    assert str(result).startswith("/riya/standalone/backups/whole_backup_")
+    assert prepared == [str(result)]
+    assert any(str(result) in cmd for cmd in commands)

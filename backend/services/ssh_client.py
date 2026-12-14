@@ -113,6 +113,7 @@ def run_ssh_command(
     command: str,
     timeout: int = 600,
     on_progress: Callable[[int], None] | None = None,
+    stdin_text: str | None = None,
 ) -> tuple[int, str, str]:
     """Run a command on a remote Linux host over SSH.
 
@@ -142,6 +143,13 @@ def run_ssh_command(
             auth_timeout=30,
         )
         _stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+        if stdin_text:
+            try:
+                _stdin.write(stdin_text)
+                _stdin.flush()
+                _stdin.channel.shutdown_write()
+            except Exception as exc:
+                raise RuntimeError("The remote command did not accept input") from exc
         channel = stdout.channel
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
@@ -378,6 +386,95 @@ def ensure_remote_backup_dir(
     )
 
 
+def remote_directory_exists(ssh: dict[str, Any], path: str) -> bool:
+    """True when ``path`` is an existing directory on the Linux host."""
+    target = (path or "").strip().rstrip("/")
+    if not target.startswith("/"):
+        return False
+    try:
+        code, out, _err = run_ssh_command(
+            command=f"test -d {shlex.quote(target)} && printf ok",
+            timeout=30,
+            **_ssh_kwargs(ssh),
+        )
+    except Exception:
+        return False
+    return code == 0 and "ok" in (out or "")
+
+
+def prepare_remote_output_dir(ssh: dict[str, Any], path: str) -> str:
+    """Create ``path`` so the SSH user can write a backup inside it.
+
+    A selected Server path such as ``/riya/standalone`` is often readable but
+    owned by root. This creates only the backup folder. When the SSH user
+    cannot create it, sudo creates that folder and gives it to the SSH user.
+    The parent directory is not chmod'd or chowned.
+    """
+    target = (path or "").strip().rstrip("/")
+    parent, _sep, leaf = target.rpartition("/")
+    if (
+        not target.startswith("/")
+        or not parent
+        or not leaf
+        or leaf in {".", ".."}
+        or ".." in target.split("/")
+        or is_unsafe_remote_backup_path(target)
+    ):
+        raise RuntimeError(f"Backup folder '{path or '(empty)'}' cannot be used.")
+
+    kwargs = _ssh_kwargs(ssh)
+    user = str(kwargs.get("username") or "").strip()
+    password = str(kwargs.get("password") or "")
+    if not user or any(char in user for char in "\r\n"):
+        raise RuntimeError("SSH username is required to create the backup folder.")
+    quoted = shlex.quote(target)
+
+    def _hide(text: str) -> str:
+        if password and password in text:
+            return text.replace(password, "[REDACTED]")
+        return text
+
+    def _ready(command: str, *, stdin_text: str | None = None) -> tuple[bool, str]:
+        try:
+            code, out, err = run_ssh_command(
+                command=command,
+                timeout=60,
+                stdin_text=stdin_text,
+                **kwargs,
+            )
+        except Exception as exc:
+            return False, _hide(str(exc))
+        if code == 0 and "ok" in (out or ""):
+            return True, ""
+        return False, _hide((err or out or f"exit {code}").strip())
+
+    ok, _detail = _ready(f"mkdir -p -- {quoted} && test -w {quoted} && printf ok")
+    if ok:
+        return target
+
+    owned = f"mkdir -p -- {quoted} && chown -- {shlex.quote(user)} {quoted}"
+    elevated = f"bash -c {shlex.quote(owned)}"
+    ok, detail = _ready(f"sudo -n {elevated} && test -w {quoted} && printf ok")
+    if ok:
+        return target
+
+    usable_password = bool(password) and "\n" not in password and "\r" not in password
+    if usable_password and user != "root":
+        ok, detail = _ready(
+            f"sudo -S -p '' {elevated} && test -w {quoted} && printf ok",
+            stdin_text=password + "\n",
+        )
+        if ok:
+            return target
+
+    raise RuntimeError(
+        f"Could not create backup folder '{target}' on the Linux server "
+        f"({detail or 'permission denied'}). The Linux user cannot write in the "
+        "selected folder, and sudo could not create the backup folder. "
+        "The parent folder was not changed."
+    )
+
+
 def ensure_remote_dir_writable_by_postgres(
     ssh: dict[str, Any],
     path: str,
@@ -599,6 +696,11 @@ def resolve_remote_mongodump_path(ssh: dict[str, Any], preferred_path: str | Non
     preferred = sibling_mongo_tool_path(preferred_path, "mongodump")
     if preferred:
         candidates.append(preferred)
+    known_dump = (
+        "/riya/standalone/mongodb-database-tools-ubuntu2204-x86_64-100.19.1/bin/mongodump"
+    )
+    if known_dump not in candidates:
+        candidates.append(known_dump)
 
     for candidate in candidates:
         cmd = f"test -x {shlex.quote(candidate)} && echo {shlex.quote(candidate)}"
@@ -647,6 +749,141 @@ def resolve_remote_mongodump_path(ssh: dict[str, Any], preferred_path: str | Non
     )
 
 
+def mongo_tools_config_document(
+    *,
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    auth_database: str,
+) -> str:
+    """YAML settings for mongodump and mongorestore 100.x.
+
+    That config file only accepts ``password``, ``uri``, and the TLS password
+    fields. Host, port, username, and the authentication database are command
+    arguments. The password stays in this document and is not placed on the
+    command line.
+    """
+    del host, port, username, auth_database
+
+    def _quote(value: str) -> str:
+        escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+
+    return f"password: {_quote(password)}\n"
+
+
+def redact_secret(text: str, secret: str | None) -> str:
+    if secret and secret in (text or ""):
+        return text.replace(secret, "[REDACTED]")
+    return text or ""
+
+
+def install_remote_mongo_config(
+    ssh: dict[str, Any],
+    *,
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    auth_database: str,
+) -> str:
+    """Write MongoDB tool settings on the Linux host. Returns the file path."""
+    import secrets
+
+    path = f"/tmp/db_autopro_mongo_{secrets.token_hex(8)}.yaml"
+    body = mongo_tools_config_document(
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+        auth_database=auth_database,
+    )
+    code, out, err = run_ssh_command(
+        command=f"umask 077 && cat > {shlex.quote(path)}",
+        timeout=30,
+        stdin_text=body,
+        **_ssh_kwargs(ssh),
+    )
+    if code != 0:
+        detail = redact_secret((err or out or f"exit {code}").strip(), password)
+        raise RuntimeError(
+            "Could not prepare MongoDB tool settings on the Linux server"
+            + (f" ({detail})" if detail else "")
+            + "."
+        )
+    return path
+
+
+def remote_dump_contains_backup_files(ssh: dict[str, Any], path: str) -> bool:
+    """True when a directory contains mongodump BSON, metadata, or an archive."""
+    target = (path or "").strip().rstrip("/")
+    if not target.startswith("/"):
+        return False
+    quoted = shlex.quote(target)
+    command = (
+        f"find {quoted} -type f \\( "
+        "-name '*.bson' -o -name '*.bson.gz' -o -name '*.metadata.json' "
+        "-o -name '*.metadata.json.gz' -o -name '*.archive' -o -name '*.archive.gz' "
+        "\\) | head -n 1"
+    )
+    try:
+        code, out, _err = run_ssh_command(command=command, timeout=60, **_ssh_kwargs(ssh))
+    except Exception:
+        return False
+    if code != 0:
+        return False
+    return any(line.strip().startswith("/") for line in (out or "").splitlines())
+
+
+def mongorestore_outcome_error(stdout: str, stderr: str) -> str | None:
+    """Return a failure reason when mongorestore exited without restoring data."""
+    import re
+
+    text = f"{stdout or ''}\n{stderr or ''}"
+    lowered = text.lower()
+    summary = re.search(
+        r"(\d+) document\(s\) restored successfully\. (\d+) document\(s\) failed to restore\.",
+        lowered,
+    )
+    restored = int(summary.group(1)) if summary else None
+    failed = int(summary.group(2)) if summary else None
+    duplicate_only = ("e11000" in lowered or "duplicate key" in lowered) and not any(
+        "failed:" in line.lower()
+        and "duplicate" not in line.lower()
+        and "e11000" not in line.lower()
+        for line in text.splitlines()
+    )
+    if summary and failed == 0:
+        if restored == 0:
+            return (
+                "mongorestore finished but restored 0 documents. "
+                "The backup folder has no dump files for the selected database."
+            )
+        return None
+    if summary and restored == 0 and failed and duplicate_only:
+        return (
+            "The backup was read, and those documents are already in this database "
+            f"({failed} duplicates were not inserted again). "
+            "Check Drop existing collections before restore (--drop) and run Restore again "
+            "to replace the current collections."
+        )
+    if "failed:" in lowered or "error scanning filesystem" in lowered:
+        detail = (stderr or stdout or "mongorestore failed").strip()
+        return detail.splitlines()[0][:500]
+    if summary and failed:
+        return (
+            f"mongorestore restored {restored} documents and {failed} failed. "
+            "Check the restore log for the first error."
+        )
+    if "0 document(s) restored" in lowered:
+        return (
+            "mongorestore finished but restored 0 documents. "
+            "The backup folder has no dump files for the selected database."
+        )
+    return None
+
+
 def build_mongodump_remote_command(
     *,
     mongodump_path: str,
@@ -659,27 +896,29 @@ def build_mongodump_remote_command(
     database: str | None = None,
     collection: str | None = None,
     gzip: bool = False,
+    config_path: str | None = None,
 ) -> str:
-    """Build a shell-safe mongodump command for execution on the Linux server."""
-    cmd = (
-        f"{shlex.quote(mongodump_path)} "
-        f"--host {shlex.quote(mongo_host)} "
-        f"--port {mongo_port} "
-    )
+    """Build a mongodump command from an argument list.
+
+    When ``config_path`` is set, the password stays in that file and is not
+    placed on the command line.
+    """
+    argv = [mongodump_path]
+    if config_path:
+        argv.extend(["--config", config_path])
+    argv.extend(["--host", mongo_host, "--port", str(mongo_port)])
     if username:
-        cmd += (
-            f"--username {shlex.quote(username)} "
-            f"--password {shlex.quote(password)} "
-            f"--authenticationDatabase {shlex.quote(auth_database)} "
-        )
+        argv.extend(["--username", username, "--authenticationDatabase", auth_database or "admin"])
+        if not config_path:
+            argv.extend(["--password", password])
     if database:
-        cmd += f"--db {shlex.quote(database)} "
+        argv.extend(["--db", database])
     if collection:
-        cmd += f"--collection {shlex.quote(collection)} "
+        argv.extend(["--collection", collection])
     if gzip:
-        cmd += "--gzip "
-    cmd += f"--out {shlex.quote(output_dir)}"
-    return cmd
+        argv.append("--gzip")
+    argv.extend(["--out", output_dir])
+    return shlex.join(argv)
 
 
 def build_mongorestore_remote_command(
@@ -695,32 +934,33 @@ def build_mongorestore_remote_command(
     collection: str | None = None,
     drop_existing: bool = False,
     extra_args: list[str] | None = None,
+    config_path: str | None = None,
 ) -> str:
-    """Build a shell-safe mongorestore command for execution on the Linux server."""
-    cmd = (
-        f"{shlex.quote(mongorestore_path)} "
-        f"--host {shlex.quote(mongo_host)} "
-        f"--port {mongo_port} "
-    )
+    """Build a mongorestore command from an argument list.
+
+    A selected database is passed with ``--nsInclude``, not the deprecated ``--db``.
+    """
+    argv = [mongorestore_path]
+    if config_path:
+        argv.extend(["--config", config_path])
+    argv.extend(["--host", mongo_host, "--port", str(mongo_port)])
     if username:
-        cmd += (
-            f"--username {shlex.quote(username)} "
-            f"--password {shlex.quote(password)} "
-            f"--authenticationDatabase {shlex.quote(auth_database)} "
-        )
-    if drop_existing and database:
-        cmd += "--drop "
-    if database:
-        cmd += f"--db {shlex.quote(database)} "
-    if collection:
-        cmd += f"--collection {shlex.quote(collection)} "
-    extra_args = extra_args or []
-    has_archive = any(arg.startswith("--archive=") for arg in extra_args)
-    for arg in extra_args:
-        cmd += f"{shlex.quote(arg)} "
+        argv.extend(["--username", username, "--authenticationDatabase", auth_database or "admin"])
+        if not config_path:
+            argv.extend(["--password", password])
+    flags = list(extra_args or [])
+    if drop_existing and "--drop" not in flags:
+        flags.append("--drop")
+    if not any(flag.startswith("--nsInclude") for flag in flags):
+        if database and collection:
+            flags.append(f"--nsInclude={database}.{collection}")
+        elif database:
+            flags.append(f"--nsInclude={database}.*")
+    argv.extend(flags)
+    has_archive = any(flag.startswith("--archive=") for flag in flags)
     if not has_archive:
-        cmd += shlex.quote(input_dir)
-    return cmd
+        argv.append(input_dir)
+    return shlex.join(argv)
 
 
 def _first_remote_binary_path(stdout: str) -> str | None:
@@ -748,6 +988,11 @@ def resolve_remote_mongorestore_path(ssh: dict[str, Any], preferred_path: str | 
     preferred = sibling_mongo_tool_path(preferred_path, "mongorestore")
     if preferred:
         candidates.append(preferred)
+    known_restore = (
+        "/riya/standalone/mongodb-database-tools-ubuntu2204-x86_64-100.19.1/bin/mongorestore"
+    )
+    if known_restore not in candidates:
+        candidates.append(known_restore)
 
     for candidate in candidates:
         cmd = f"test -x {shlex.quote(candidate)} && echo {shlex.quote(candidate)}"

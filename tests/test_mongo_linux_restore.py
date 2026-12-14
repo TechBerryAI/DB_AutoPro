@@ -224,8 +224,12 @@ def test_linux_restore_uses_mongo_credentials_and_discovered_binary(
     )
 
     def fake_run(*, command, username, **kwargs):
-        commands.append(command)
+        commands.append((command, kwargs.get("stdin_text")))
         assert username == "mongodb"
+        if "find " in command:
+            return 0, "/tmp/dump/amazon_db/users.bson\n", ""
+        if DISCOVERED in command:
+            return 0, "5 document(s) restored successfully\n", ""
         return 0, "", ""
 
     monkeypatch.setattr("backend.services.ssh_client.run_ssh_command", fake_run)
@@ -250,13 +254,17 @@ def test_linux_restore_uses_mongo_credentials_and_discovered_binary(
     )
 
     assert commands
-    remote_cmd = commands[-1]
-    assert DISCOVERED in remote_cmd
-    assert "--username riya" in remote_cmd
-    assert "--authenticationDatabase admin" in remote_cmd
-    assert "--host 192.168.0.73" in remote_cmd
-    assert "--port 27018" in remote_cmd
-    assert "mongodb" not in remote_cmd.split("--username", 1)[-1].split()[0]
+    remote_cmd = next(item[0] for item in commands if DISCOVERED in item[0])
+    config_body = next(item[1] for item in commands if item[1])
+    assert "--config" in remote_cmd
+    assert "--host" in remote_cmd and "192.168.0.73" in remote_cmd
+    assert "27018" in remote_cmd
+    assert "--username" in remote_cmd and "riya" in remote_cmd
+    assert "--authenticationDatabase" in remote_cmd and "admin" in remote_cmd
+    assert "--nsInclude=amazon_db.*" in remote_cmd
+    assert "--db" not in remote_cmd
+    assert "mongo-secret" not in remote_cmd
+    assert config_body.strip() == 'password: "mongo-secret"'
     assert STALE_RESTORE not in remote_cmd
 
 
@@ -279,7 +287,13 @@ def test_linux_restore_ignores_stale_preferred_when_resolving(monkeypatch, tmp_p
     )
     monkeypatch.setattr(
         "backend.services.ssh_client.run_ssh_command",
-        lambda **_kwargs: (0, "", ""),
+        lambda **kwargs: (
+            0,
+            "/tmp/dump/amazon_db/users.bson\n"
+            if "find " in kwargs.get("command", "")
+            else "1 document(s) restored successfully\n",
+            "",
+        ),
     )
 
     request = RestoreRequest(
@@ -320,3 +334,40 @@ def test_restore_catalog_preview_does_not_use_stale_path(tmp_path: Path, monkeyp
     assert "mongorestore" in preview
     assert "--username riya" in preview
     assert "192.168.0.73" in preview
+
+
+def test_restore_outcome_reports_documents_already_present() -> None:
+    from backend.services.ssh_client import mongorestore_outcome_error
+
+    message = mongorestore_outcome_error(
+        "",
+        "continuing through error: E11000 duplicate key error collection: amazon_db.orders\n"
+        "0 document(s) restored successfully. 103951 document(s) failed to restore.\n",
+    )
+    assert message is not None
+    assert "already in this database" in message
+    assert "103951" in message
+    assert "no dump files" not in message
+
+
+def test_restore_outcome_reports_empty_selection() -> None:
+    from backend.services.ssh_client import mongorestore_outcome_error
+
+    message = mongorestore_outcome_error(
+        "",
+        "0 document(s) restored successfully. 0 document(s) failed to restore.\n",
+    )
+    assert message is not None
+    assert "no dump files" in message
+
+
+def test_restore_outcome_accepts_inserted_documents() -> None:
+    from backend.services.ssh_client import mongorestore_outcome_error
+
+    assert (
+        mongorestore_outcome_error(
+            "",
+            "100000 document(s) restored successfully. 0 document(s) failed to restore.\n",
+        )
+        is None
+    )

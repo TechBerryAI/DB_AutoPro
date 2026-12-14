@@ -19,6 +19,7 @@ from backend.services.mysql_patch.command_runner import (
     apt_install_command,
     dnf_upgrade_yes_command,
     is_install_command,
+    resolve_privilege,
 )
 from backend.services.mysql_patch.errors import MysqlPatchSafetyError
 from backend.services.mysql_patch.models import (
@@ -29,6 +30,17 @@ from backend.services.mysql_patch.models import (
 )
 from backend.services.mysql_patch.plan_service import PlanService
 from backend.services.mysql_patch.redaction import redact_text
+
+
+def approved_install_command(runner: CommandRunner, plan: PatchPlan) -> str:
+    """Build the one install command for this plan. The password stays out of the text."""
+    privilege = resolve_privilege(runner)
+    if plan.package_manager.value == "dnf":
+        return dnf_upgrade_yes_command(plan.target_version, privilege=privilege)
+    if plan.package_manager.value == "apt":
+        return apt_install_command(plan.server_package, plan.target_version, privilege=privilege)
+    raise MysqlPatchSafetyError("This package manager cannot be installed from the patch page")
+
 
 class PackageInstaller(Protocol):
     """Sends one already revalidated install command."""
@@ -41,12 +53,7 @@ class GuardedPackageInstaller:
     """Send the one install command that matches the approved plan."""
 
     def install_approved(self, runner: CommandRunner, plan: PatchPlan) -> CommandResult:
-        if plan.package_manager.value == "dnf":
-            command = dnf_upgrade_yes_command()
-        elif plan.package_manager.value == "apt":
-            command = apt_install_command(plan.server_package, plan.target_version)
-        else:
-            raise MysqlPatchSafetyError("This package manager cannot be installed from the patch page")
+        command = approved_install_command(runner, plan)
         if not is_install_command(command):
             raise MysqlPatchSafetyError("Install command failed its own safety check")
         result = runner.run(command, timeout=900)
@@ -97,6 +104,7 @@ class PatchExecutor:
         plan: PatchPlan,
         *,
         backup_path: str | None = None,
+        database: str | None = None,
         mode: str = "dry_run",
         on_stage: StageCallback | None = None,
     ) -> ExecutionReport:
@@ -120,8 +128,12 @@ class PatchExecutor:
             )
         try:
             if mode == "execute":
-                return self._install(runner, plan, backup_path=backup_path, on_stage=on_stage, started=started)
-            return self._dry_run(runner, plan, backup_path=backup_path, on_stage=on_stage, started=started)
+                return self._install(
+                    runner, plan, backup_path=backup_path, database=database, on_stage=on_stage, started=started
+                )
+            return self._dry_run(
+                runner, plan, backup_path=backup_path, database=database, on_stage=on_stage, started=started
+            )
         finally:
             self._guard.release(plan.server_id)
 
@@ -131,13 +143,14 @@ class PatchExecutor:
         plan: PatchPlan,
         *,
         backup_path: str | None,
+        database: str | None,
         on_stage: StageCallback | None,
         started: datetime,
     ) -> ExecutionReport:
         stage = ExecutionStage.REVALIDATED
         self._notify(on_stage, stage, "Revalidating the approved plan")
         try:
-            checked = self._plans.revalidate(runner, plan, backup_path=backup_path)
+            checked = self._plans.revalidate(runner, plan, backup_path=backup_path, database=database)
         except Exception as exc:
             message = redact_text(str(exc)) or "Dry-run failed"
             return self._report(
@@ -194,13 +207,14 @@ class PatchExecutor:
         plan: PatchPlan,
         *,
         backup_path: str | None,
+        database: str | None,
         on_stage: StageCallback | None,
         started: datetime,
     ) -> ExecutionReport:
         stage = ExecutionStage.REVALIDATED
         self._notify(on_stage, stage, "Revalidating the approved plan before install")
         try:
-            checked = self._plans.revalidate(runner, plan, backup_path=backup_path)
+            checked = self._plans.revalidate(runner, plan, backup_path=backup_path, database=database)
         except Exception as exc:
             message = redact_text(str(exc)) or "Revalidation failed"
             return self._report(
@@ -236,10 +250,7 @@ class PatchExecutor:
             )
 
         try:
-            if plan.package_manager.value == "dnf":
-                install_command = dnf_upgrade_yes_command()
-            else:
-                install_command = apt_install_command(plan.server_package, plan.target_version)
+            install_command = approved_install_command(runner, plan)
         except Exception as exc:
             message = redact_text(str(exc)) or "Install command was not built"
             return self._report(

@@ -187,7 +187,7 @@ def test_rhel_and_older_centos_are_rejected_without_apt():
     assert CMD_APT_GET not in rhel.calls
     assert CMD_APT_GET not in older.calls
     assert CMD_DNF not in rhel.calls
-    assert dnf_upgrade_assumeno_command() not in older.calls
+    assert dnf_upgrade_assumeno_command(CANDIDATE) not in older.calls
 
 
 def test_dnf_command_failure_stops_before_a_simulation():
@@ -204,17 +204,30 @@ def test_dnf_command_failure_stops_before_a_simulation():
 
 
 def test_unrestricted_dnf_upgrade_is_not_allowlisted():
+    pinned = dnf_upgrade_yes_command(CANDIDATE)
     assert is_allowed_command("dnf upgrade -y") is False
-    assert is_allowed_command(dnf_upgrade_yes_command()) is True
-    assert is_allowed_command(dnf_upgrade_yes_command() + "; reboot") is False
+    assert is_allowed_command(pinned) is True
+    assert is_allowed_command(dnf_upgrade_yes_command(CANDIDATE, privilege="root")) is True
+    assert is_allowed_command(dnf_upgrade_yes_command(CANDIDATE, privilege="sudo-s")) is True
+    assert is_allowed_command(pinned + "; reboot") is False
     assert is_allowed_command("dnf upgrade --assumeno") is False
     assert is_allowed_command("dnf upgrade --assumeno mysql-server") is False
-    assert is_allowed_command(dnf_upgrade_assumeno_command()) is True
+    assert is_allowed_command(CMD_DNF_UPGRADE_ASSUMENO) is False
+    assert is_allowed_command(
+        "sudo -n dnf upgrade -y mysql8.4-8.4.3-1.el10 mysql8.4-common-8.4.2-1.el10 "
+        "mysql8.4-errmsg-8.4.3-1.el10 mysql8.4-server-8.4.3-1.el10"
+    ) is False
+    assert is_allowed_command(dnf_upgrade_assumeno_command(CANDIDATE)) is True
+    sudo_preview = dnf_upgrade_assumeno_command(CANDIDATE, privilege="sudo-s")
+    assert is_allowed_command(sudo_preview) is True
+    assert "--assumeno" in sudo_preview
+    assert "-y" not in sudo_preview
+    assert "password" not in sudo_preview
 
 
 def test_preview_reports_an_available_update_without_installing():
     responses = _responses()
-    responses[CMD_DNF_UPGRADE_ASSUMENO] = (1, _simulation(), "")
+    responses[dnf_upgrade_assumeno_command(CANDIDATE)] = (1, _simulation(), "")
     preview = PackagePreviewService(
         precheck=PrecheckService(backups=_Backups(BackupReadinessState.READABLE_UNVERIFIED, "readable, not a restore"), jobs=_Jobs([]))
     ).preview(FakeRunner(responses), server_id="centos-01", backup_path="/home/user/db_autopro_backups/a.sql")
@@ -237,7 +250,7 @@ def test_preview_reports_dependencies_and_removals_and_rejects_them():
         " mysql-old          x86_64        8.4.2-1.el10      @appstream      1.0 M\n"
     )
     responses = _responses()
-    responses[CMD_DNF_UPGRADE_ASSUMENO] = (1, _simulation(extra=removal).replace("Upgrade  2 Packages", "Upgrade  2 Packages\nRemove  1 Package"), "")
+    responses[dnf_upgrade_assumeno_command(CANDIDATE)] = (1, _simulation(extra=removal).replace("Upgrade  2 Packages", "Upgrade  2 Packages\nRemove  1 Package"), "")
     preview = PackagePreviewService(
         precheck=PrecheckService(backups=_Backups(BackupReadinessState.READABLE_UNVERIFIED, "readable"), jobs=_Jobs([]))
     ).preview(FakeRunner(responses), server_id="centos-01", backup_path="C:/backup.sql")
@@ -250,7 +263,7 @@ def test_preview_reports_dependencies_and_removals_and_rejects_them():
         "Installing dependencies:\n"
         " openssl           x86_64        3.2.2-1.el10      baseos          2.0 M\n"
     )
-    responses[CMD_DNF_UPGRADE_ASSUMENO] = (1, _simulation(extra=dependency), "")
+    responses[dnf_upgrade_assumeno_command(CANDIDATE)] = (1, _simulation(extra=dependency), "")
     blocked = PackagePreviewService(
         precheck=PrecheckService(backups=_Backups(BackupReadinessState.READABLE_UNVERIFIED, "readable"), jobs=_Jobs([]))
     ).preview(FakeRunner(responses), server_id="centos-01", backup_path="C:/backup.sql")
@@ -261,7 +274,7 @@ def test_preview_reports_dependencies_and_removals_and_rejects_them():
 
 def test_backup_remains_unverified_and_plan_changes_invalidate_approval():
     responses = _responses()
-    responses[CMD_DNF_UPGRADE_ASSUMENO] = (1, _simulation(), "")
+    responses[dnf_upgrade_assumeno_command(CANDIDATE)] = (1, _simulation(), "")
     service = PlanService(
         preview=PackagePreviewService(
             precheck=PrecheckService(
@@ -288,7 +301,7 @@ def test_backup_remains_unverified_and_plan_changes_invalidate_approval():
     approved = service.approve(plan, approved_by="operator", high_risk_confirmed=True)
 
     changed = _responses(candidate="8.4.4-1.el10")
-    changed[CMD_DNF_UPGRADE_ASSUMENO] = (1, _simulation("8.4.4-1.el10"), "")
+    changed[dnf_upgrade_assumeno_command("8.4.4-1.el10")] = (1, _simulation("8.4.4-1.el10"), "")
     checked = service.revalidate(FakeRunner(changed), approved, backup_path="C:/backup.sql")
     assert checked.valid is False
     assert checked.execution_allowed is False
@@ -297,7 +310,7 @@ def test_backup_remains_unverified_and_plan_changes_invalidate_approval():
 
 def test_apply_stays_dry_run_and_does_not_call_the_installer():
     responses = _responses()
-    responses[CMD_DNF_UPGRADE_ASSUMENO] = (1, _simulation(), "")
+    responses[dnf_upgrade_assumeno_command(CANDIDATE)] = (1, _simulation(), "")
     plans = PlanService(
         preview=PackagePreviewService(
             precheck=PrecheckService(
@@ -325,7 +338,7 @@ def test_apply_stays_dry_run_and_does_not_call_the_installer():
         approved,
         backup_path="C:/backup.sql",
     )
-    install = dnf_upgrade_yes_command()
+    install = dnf_upgrade_yes_command(CANDIDATE, privilege="root")
     install_responses = dict(responses)
     install_responses[install] = (0, "Complete!", "")
     installed = PatchExecutor(plans=plans).execute(
@@ -349,7 +362,7 @@ def test_apply_stays_dry_run_and_does_not_call_the_installer():
 
 def test_verification_succeeds_only_when_rpm_service_and_sql_checks_ran():
     plan_responses = _responses()
-    plan_responses[CMD_DNF_UPGRADE_ASSUMENO] = (1, _simulation(), "")
+    plan_responses[dnf_upgrade_assumeno_command(CANDIDATE)] = (1, _simulation(), "")
     plans = PlanService(
         preview=PackagePreviewService(
             precheck=PrecheckService(
@@ -824,9 +837,10 @@ def test_current_centos_package_is_not_a_precheck_failure():
     assert candidate.status.value == "warning"
     assert candidate.summary == "No newer MySQL package is available from the CentOS repositories"
     assert report.discovery.repository_origin == PackageOrigin.CENTOS_REPOSITORIES
-    assert report.precheck_passed is True
+    assert report.precheck_passed is False
     assert report.ready_for_plan is False
-    assert next(item for item in report.checks if item.code == "sudo").status.value == "warning"
+    assert next(item for item in report.checks if item.code == "sudo").status.value == "fail"
+    assert "No newer MySQL package" not in (report.stop_reason or "")
 
 
 def test_uncertain_repository_still_fails_the_candidate_check():
@@ -865,8 +879,8 @@ def test_passwordless_sudo_is_explicit_for_a_read_only_precheck():
     assert history_commands
     assert all("sudo" not in command for command in history_commands)
     assert CMD_SUDO_CHECK in runner.calls
-    assert sudo.status.value == "warning"
-    assert "Passwordless sudo is not available" in sudo.summary
+    assert sudo.status.value == "fail"
+    assert "passwordless sudo is not available" in sudo.summary
     assert "password is required" in sudo.summary
     assert CMD_DF_DNF in runner.calls
     assert "DNF history" not in (report.stop_reason or "")
