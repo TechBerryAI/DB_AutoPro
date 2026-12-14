@@ -137,8 +137,13 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (SystemExit, KeyboardInterrupt):
+    except SystemExit:
         raise
     except BaseException as exc:  # noqa: BLE001 - last-resort launcher guard
+        from desktop.window_icon import is_tk_shutdown_noise
+
+        if is_tk_shutdown_noise(exc):
+            print("Closing the desktop. Goodbye.", flush=True)
+            sys.exit(0)
         _report_startup_failure(exc)
         sys.exit(1)
