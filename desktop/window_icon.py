@@ -85,6 +85,25 @@ def apply_window_icon(window) -> None:
         pass
 
 
+def is_tk_shutdown_noise(exc: BaseException) -> bool:
+    """True for known CustomTkinter/Tk cleanup errors during window close."""
+    if isinstance(exc, KeyboardInterrupt):
+        return True
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if name == "TclError" or "tclerror" in name.lower():
+        return any(
+            token in text
+            for token in (
+                "can't delete tcl command",
+                "cannot delete tcl command",
+                "application has been destroyed",
+                "invalid command name",
+            )
+        )
+    return False
+
+
 def prepare_ctk_shutdown(window) -> None:
     """Drop scheduled DPI and redraw callbacks before a root window is destroyed.
 

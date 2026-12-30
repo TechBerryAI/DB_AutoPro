@@ -12,6 +12,12 @@ from backend.models.schemas import DatabaseType
 from backend.services.patch_service import PatchService
 from backend.services.postgres_patch.admin_check import assess_administrator, format_report
 from backend.services.postgres_patch.identity import DatabaseIdentityError, read_database_identity
+from backend.services.postgres_patch.minor_upgrade import (
+    format_upgrade_review,
+    read_current_server,
+    review_minor_upgrade,
+    verify_upgraded_server,
+)
 from backend.services.postgres_patch.db_history import DatabaseHistoryError, read_history_identities
 from backend.services.postgres_patch.sql_patch import (
     file_sha256,
@@ -50,6 +56,8 @@ class PostgresPatchView(BaseView):
         self._backend_pid = 0
         self._rollback_options: dict[str, object] = {}
         self._rollback_of = ""
+        self._upgrade_server = None
+        self._upgrade_review = None
         self._build()
 
     def refresh(self, *, force: bool = False) -> None:
@@ -62,6 +70,14 @@ class PostgresPatchView(BaseView):
         self._report = None
         self._identity = None
         self._rollback_of = ""
+        self._upgrade_server = None
+        self._upgrade_review = None
+        if hasattr(self, "upgrade_box"):
+            self._write(
+                self.upgrade_box,
+                "Check the current PostgreSQL server, then review the patch upgrade. "
+                "A patch upgrade uses pg_basebackup and does not use pg_upgrade.",
+            )
         self._clear_review()
         self._show_connection()
         self._show_history()
@@ -80,8 +96,8 @@ class PostgresPatchView(BaseView):
             self.theme,
             "Patching",
             subtitle=(
-                "Run administrator checks, review a SQL patch, then execute it. "
-                "This page does not install packages."
+                "Review a PostgreSQL patch upgrade, or run administrator checks and a SQL patch. "
+                "This page does not install packages or stop the server."
             ),
         ).pack(anchor="w", fill="x", pady=(0, 8))
 
@@ -110,6 +126,73 @@ class PostgresPatchView(BaseView):
         self.check_button.pack(anchor="w", pady=(0, 4))
         self.results = self._textbox(
             scroll, "Run administration checks after PostgreSQL is connected.", title="Check results"
+        )
+
+        upgrade_shell, upgrade = card(scroll, self.theme, title="Patch Upgrade")
+        upgrade_shell.pack(fill="x", pady=(0, 8))
+        upgrade.grid_columnconfigure(1, weight=1)
+        self._label(upgrade, "Target version").grid(row=0, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.upgrade_version = win_entry(upgrade, self.theme, placeholder="16.14", width=160)
+        self.upgrade_version.grid(row=0, column=1, pady=4, sticky="w")
+        self._label(upgrade, "New data directory").grid(row=1, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.upgrade_directory = win_entry(
+            upgrade, self.theme, placeholder="/data/postgresql/16.14", width=360
+        )
+        self.upgrade_directory.grid(row=1, column=1, pady=4, sticky="ew")
+        self._label(upgrade, "Temporary test port").grid(row=2, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.upgrade_port = win_entry(upgrade, self.theme, placeholder="Leave blank to keep the current port", width=240)
+        self.upgrade_port.grid(row=2, column=1, pady=4, sticky="w")
+        self.upgrade_backup_var = ctk.BooleanVar(value=False)
+        self.upgrade_compat_var = ctk.BooleanVar(value=False)
+        self.upgrade_rollback_var = ctk.BooleanVar(value=False)
+        self.upgrade_window_var = ctk.BooleanVar(value=False)
+        win_check(
+            upgrade,
+            self.theme,
+            text="A current backup exists",
+            variable=self.upgrade_backup_var,
+            command=self._sync_buttons,
+        ).grid(row=3, column=0, columnspan=2, pady=(6, 2), sticky="w")
+        win_check(
+            upgrade,
+            self.theme,
+            text="Compatibility checks for this minor version are done",
+            variable=self.upgrade_compat_var,
+            command=self._sync_buttons,
+        ).grid(row=4, column=0, columnspan=2, pady=2, sticky="w")
+        win_check(
+            upgrade,
+            self.theme,
+            text="Keep the old cluster until the new server is verified",
+            variable=self.upgrade_rollback_var,
+            command=self._sync_buttons,
+        ).grid(row=5, column=0, columnspan=2, pady=2, sticky="w")
+        win_check(
+            upgrade,
+            self.theme,
+            text="The maintenance window is approved. Final cutover needs downtime.",
+            variable=self.upgrade_window_var,
+            command=self._sync_buttons,
+        ).grid(row=6, column=0, columnspan=2, pady=(2, 6), sticky="w")
+        upgrade_actions = self._transparent(upgrade)
+        upgrade_actions.grid(row=7, column=0, columnspan=2, pady=(4, 2), sticky="w")
+        self.upgrade_check_button = secondary_button(
+            upgrade_actions, self.theme, text="Check Current Server", command=self._start_upgrade_check, width=160
+        )
+        self.upgrade_check_button.pack(side="left")
+        self.upgrade_review_button = secondary_button(
+            upgrade_actions, self.theme, text="Review Patch Upgrade", command=self._review_upgrade, width=160
+        )
+        self.upgrade_review_button.pack(side="left", padx=(8, 0))
+        self.upgrade_verify_button = secondary_button(
+            upgrade_actions, self.theme, text="Verify Upgraded Server", command=self._start_upgrade_verify, width=170
+        )
+        self.upgrade_verify_button.pack(side="left", padx=(8, 0))
+        self.upgrade_box = self._textbox(
+            scroll,
+            "Check the current PostgreSQL server, then review the patch upgrade. "
+            "A patch upgrade uses pg_basebackup and does not use pg_upgrade.",
+            title="Patch upgrade review",
         )
 
         patch_shell, patch = card(scroll, self.theme, title="SQL Patch")
@@ -341,6 +424,83 @@ class PostgresPatchView(BaseView):
         text = self.connection.summary if self.connection else "PostgreSQL is not connected"
         self.connection_label.configure(text=text)
 
+    def _start_upgrade_check(self) -> None:
+        if self._busy or not _postgres_connected(self.connection):
+            return
+        self._busy = True
+        self._upgrade_review = None
+        self._sync_buttons()
+
+        def task() -> None:
+            current = read_current_server(_live_query)
+            self.after(0, lambda: self._finish_upgrade_check(current))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _finish_upgrade_check(self, current) -> None:
+        self._busy = False
+        self._upgrade_server = current
+        if current.error:
+            text = current.error
+        else:
+            recovery = "yes" if current.in_recovery else "no"
+            text = (
+                "Current PostgreSQL server\n"
+                f"Version: {current.version.label() if current.version else current.version_text}\n"
+                f"Data directory: {current.data_directory}\n"
+                f"Port: {current.port}\n"
+                f"In recovery: {recovery}"
+            )
+        self._write(self.upgrade_box, text)
+        self._sync_buttons()
+        self.log("PostgreSQL patch upgrade server check finished")
+
+    def _review_upgrade(self) -> None:
+        if self._busy or self._upgrade_server is None:
+            return
+        review = review_minor_upgrade(
+            self._upgrade_server,
+            target_version=self.upgrade_version.get(),
+            new_data_directory=self.upgrade_directory.get(),
+            test_port=self.upgrade_port.get(),
+            backup_confirmed=bool(self.upgrade_backup_var.get()),
+            compatibility_confirmed=bool(self.upgrade_compat_var.get()),
+            rollback_confirmed=bool(self.upgrade_rollback_var.get()),
+            maintenance_confirmed=bool(self.upgrade_window_var.get()),
+        )
+        self._upgrade_review = review
+        self._write(self.upgrade_box, format_upgrade_review(review))
+        self._sync_buttons()
+        self.log("PostgreSQL patch upgrade reviewed")
+
+    def _start_upgrade_verify(self) -> None:
+        review = self._upgrade_review
+        if self._busy or review is None or not review.ready:
+            return
+        target = self.upgrade_version.get().strip()
+        directory = self.upgrade_directory.get().strip()
+        port_text = self.upgrade_port.get().strip()
+        port = int(port_text) if port_text else (self._upgrade_server.port if self._upgrade_server else 0)
+        self._busy = True
+        self._sync_buttons()
+
+        def task() -> None:
+            text = verify_upgraded_server(
+                _live_query,
+                target_version=target,
+                data_directory=directory,
+                port=port,
+            )
+            self.after(0, lambda: self._finish_upgrade_verify(text))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _finish_upgrade_verify(self, text: str) -> None:
+        self._busy = False
+        self._write(self.upgrade_box, text)
+        self._sync_buttons()
+        self.log("PostgreSQL patch upgrade verification finished")
+
     def _operator(self) -> str:
         if self.owner_username:
             return self.owner_username
@@ -409,6 +569,15 @@ class PostgresPatchView(BaseView):
             busy=self._busy,
         )
         self.check_button.configure(state="disabled" if self._busy or not connected else "normal")
+        if hasattr(self, "upgrade_check_button"):
+            upgrade_state = "disabled" if self._busy or not connected else "normal"
+            self.upgrade_check_button.configure(state=upgrade_state)
+            self.upgrade_review_button.configure(
+                state="normal" if connected and self._upgrade_server and not self._busy else "disabled"
+            )
+            self.upgrade_verify_button.configure(
+                state="normal" if connected and self._upgrade_review and self._upgrade_review.ready and not self._busy else "disabled"
+            )
         self.validate_button.configure(
             state="normal" if connected and checks_ready and path and not self._busy else "disabled"
         )
