@@ -316,6 +316,13 @@ class PatchHistoryEntry(BaseModel):
     patch_name: str = ""
     system_identifier: str = ""
     database_oid: str = ""
+    # Defaults keep older patch_history.json rows loadable.
+    lock_timeout_seconds: int = 5
+    statement_timeout_minutes: int = 15
+    rollback_file: str = ""
+    rollback_checksum: str = ""
+    rollback_of: str = ""
+    recorded_in_database: bool = False
 
 
 class HealthCheckResult(BaseModel):

@@ -12,17 +12,25 @@ from backend.models.schemas import DatabaseType
 from backend.services.patch_service import PatchService
 from backend.services.postgres_patch.admin_check import assess_administrator, format_report
 from backend.services.postgres_patch.identity import DatabaseIdentityError, read_database_identity
-from backend.services.postgres_patch.sql_patch import format_patch_review, inspect_sql_patch
+from backend.services.postgres_patch.db_history import DatabaseHistoryError, read_history_identities
+from backend.services.postgres_patch.sql_patch import (
+    file_sha256,
+    format_patch_review,
+    inspect_sql_patch,
+    validate_timeouts,
+)
 from backend.services.postgres_patch.workflow import (
+    cancel_backend,
     format_history_lines,
     format_operator_review,
     run_reviewed_patch,
 )
 from desktop.design_system import card, primary_button, secondary_button
+from desktop.overlay import alert, confirm
 from desktop.postgres_patch_flow import execution_block_reason
 from desktop.theme import ThemeManager, themed_scrollable_frame
 from desktop.views.base_view import BaseView
-from desktop.win_widgets import win_check, win_entry, win_page_header
+from desktop.win_widgets import win_check, win_combo, win_entry, win_page_header
 
 
 class PostgresPatchView(BaseView):
@@ -37,6 +45,11 @@ class PostgresPatchView(BaseView):
         self._review_shown = False
         self._suppress_option = False
         self._busy = False
+        self._executing = False
+        self._cancel_requested = False
+        self._backend_pid = 0
+        self._rollback_options: dict[str, object] = {}
+        self._rollback_of = ""
         self._build()
 
     def refresh(self, *, force: bool = False) -> None:
@@ -48,6 +61,7 @@ class PostgresPatchView(BaseView):
     def on_connection_changed(self) -> None:
         self._report = None
         self._identity = None
+        self._rollback_of = ""
         self._clear_review()
         self._show_connection()
         self._show_history()
@@ -109,7 +123,7 @@ class PostgresPatchView(BaseView):
             path_row, self.theme, placeholder="Path to a .sql patch file", width=320
         )
         self.sql_file.grid(row=0, column=0, sticky="ew")
-        self.sql_file.bind("<KeyRelease>", self._on_sql_changed)
+        self.sql_file.bind("<KeyRelease>", self._on_sql_path_changed)
         secondary_button(path_row, self.theme, text="Browse", command=self._browse, width=75).grid(
             row=0, column=1, padx=(8, 0)
         )
@@ -118,11 +132,50 @@ class PostgresPatchView(BaseView):
             patch, self.theme, placeholder="Optional note for patch history", width=320
         )
         self.description.grid(row=1, column=1, pady=4, sticky="ew")
-        self.description.bind("<KeyRelease>", self._on_sql_changed)
-        self.validate_button = secondary_button(
-            patch, self.theme, text="Validate SQL File", command=self._start_validate, width=130
+        self.description.bind("<KeyRelease>", self._on_description_changed)
+
+        self._label(patch, "Rollback SQL file").grid(row=2, column=0, padx=(0, 8), pady=4, sticky="e")
+        rb_row = self._transparent(patch)
+        rb_row.grid(row=2, column=1, pady=4, sticky="ew")
+        rb_row.grid_columnconfigure(0, weight=1)
+        self.rollback_file = win_entry(
+            rb_row, self.theme, placeholder="Optional rollback .sql for this patch", width=320
         )
-        self.validate_button.grid(row=2, column=0, columnspan=2, pady=(8, 4), sticky="w")
+        self.rollback_file.grid(row=0, column=0, sticky="ew")
+        self.rollback_file.bind("<KeyRelease>", self._on_description_changed)
+        secondary_button(rb_row, self.theme, text="Browse", command=self._browse_rollback, width=75).grid(
+            row=0, column=1, padx=(8, 0)
+        )
+
+        self._label(patch, "Lock timeout (seconds)").grid(row=3, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.lock_timeout = win_entry(patch, self.theme, placeholder="5", width=80)
+        self.lock_timeout.insert(0, "5")
+        self.lock_timeout.grid(row=3, column=1, pady=4, sticky="w")
+        self._label(patch, "Statement timeout (minutes)").grid(row=4, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.statement_timeout = win_entry(patch, self.theme, placeholder="15", width=80)
+        self.statement_timeout.insert(0, "15")
+        self.statement_timeout.grid(row=4, column=1, pady=4, sticky="w")
+
+        self.db_history_var = ctk.BooleanVar(value=True)
+        self.db_history_box = win_check(
+            patch,
+            self.theme,
+            text="Record patch history in the target database",
+            variable=self.db_history_var,
+        )
+        self.db_history_box.grid(row=5, column=0, columnspan=2, pady=(4, 2), sticky="w")
+
+        action_row = self._transparent(patch)
+        action_row.grid(row=6, column=0, columnspan=2, pady=(8, 4), sticky="w")
+        self.validate_button = secondary_button(
+            action_row, self.theme, text="Validate SQL File", command=self._start_validate, width=130
+        )
+        self.validate_button.pack(side="left")
+        self.view_script_button = secondary_button(
+            action_row, self.theme, text="View Full Script", command=self._view_full_script, width=130
+        )
+        self.view_script_button.pack(side="left", padx=(8, 0))
+
         self.repeat_var = ctk.BooleanVar(value=False)
         self.repeat_box = win_check(
             patch,
@@ -131,7 +184,7 @@ class PostgresPatchView(BaseView):
             variable=self.repeat_var,
             command=self._on_execution_option,
         )
-        self.repeat_box.grid(row=3, column=0, columnspan=2, pady=(4, 2), sticky="w")
+        self.repeat_box.grid(row=7, column=0, columnspan=2, pady=(4, 2), sticky="w")
         self.nontx_var = ctk.BooleanVar(value=False)
         self.nontx_box = win_check(
             patch,
@@ -140,7 +193,7 @@ class PostgresPatchView(BaseView):
             variable=self.nontx_var,
             command=self._on_execution_option,
         )
-        self.nontx_box.grid(row=4, column=0, columnspan=2, pady=2, sticky="w")
+        self.nontx_box.grid(row=8, column=0, columnspan=2, pady=2, sticky="w")
         self.reconcile_var = ctk.BooleanVar(value=False)
         self.reconcile_box = win_check(
             patch,
@@ -149,11 +202,24 @@ class PostgresPatchView(BaseView):
             variable=self.reconcile_var,
             command=self._on_execution_option,
         )
-        self.reconcile_box.grid(row=5, column=0, columnspan=2, pady=(2, 4), sticky="w")
+        self.reconcile_box.grid(row=9, column=0, columnspan=2, pady=(2, 4), sticky="w")
+
+        self._label(patch, "Run rollback").grid(row=10, column=0, padx=(0, 8), pady=4, sticky="e")
+        self.rollback_pick = ctk.StringVar(value="(none)")
+        self.rollback_menu = win_combo(
+            patch,
+            self.theme,
+            values=["(none)"],
+            variable=self.rollback_pick,
+            command=self._on_rollback_pick,
+            width=320,
+        )
+        self.rollback_menu.grid(row=10, column=1, pady=4, sticky="w")
+
         self.patch_preview = self._textbox(
             scroll,
             "Validate a SQL file to see its name, checksum, and preview.",
-            title="Patch preview",
+            title="Patch Preview",
         )
 
         review_shell, review = card(scroll, self.theme, title="Review")
@@ -180,23 +246,31 @@ class PostgresPatchView(BaseView):
 
         execution_shell, execution = card(scroll, self.theme, title="Execution and Verification")
         execution_shell.pack(fill="x", pady=(0, 8))
+        exec_row = self._transparent(execution)
+        exec_row.pack(anchor="w", pady=(0, 6))
         self.execute_button = primary_button(
-            execution, self.theme, text="Execute Patch", command=self._start_execute, width=110
+            exec_row, self.theme, text="Execute Patch", command=self._start_execute, width=110
         )
-        self.execute_button.pack(anchor="w", pady=(0, 6))
+        self.execute_button.pack(side="left")
+        self.cancel_button = secondary_button(
+            exec_row, self.theme, text="Cancel Patch", command=self._cancel_patch, width=110
+        )
+        self.cancel_button.pack(side="left", padx=(8, 0))
+        self.cancel_button.configure(state="disabled")
         self.reason_label = ctk.CTkLabel(
             execution,
             text="",
             justify="left",
             anchor="w",
-            font=self.theme.font(8),
+            font=self.theme.font(9),
             text_color=self.theme.c("text_secondary"),
+            wraplength=560,
         )
         self.reason_label.pack(fill="x", pady=(0, 4))
         self.execution_box = self._textbox(
             scroll,
             "Execution status and verification status appear here.",
-            title="Execution status",
+            title="Execution Status",
         )
 
         history_shell, history_body = card(scroll, self.theme, title="Patch History")
@@ -222,7 +296,7 @@ class PostgresPatchView(BaseView):
             text=text if text.endswith(":") else f"{text}:",
             font=self.theme.font(9),
             text_color=self.theme.c("text_primary"),
-            width=120,
+            width=180,
             anchor="e",
         )
 
@@ -280,7 +354,20 @@ class PostgresPatchView(BaseView):
         if hasattr(self, "confirm_var"):
             self.confirm_var.set(False)
 
+    def _on_sql_path_changed(self, _event=None) -> None:
+        """SQL path typed or browsed — drop any pending rollback link."""
+        self._rollback_of = ""
+        self._reset_patch_form_state()
+
+    def _on_description_changed(self, _event=None) -> None:
+        """Description / optional rollback-file edits keep self._rollback_of."""
+        self._reset_patch_form_state()
+
     def _on_sql_changed(self, _event=None) -> None:
+        """Backward-compatible alias used by rollback pick (clears path state first)."""
+        self._on_sql_path_changed()
+
+    def _reset_patch_form_state(self) -> None:
         self._suppress_option = True
         if hasattr(self, "repeat_var"):
             self.repeat_var.set(False)
@@ -325,6 +412,10 @@ class PostgresPatchView(BaseView):
         self.validate_button.configure(
             state="normal" if connected and checks_ready and path and not self._busy else "disabled"
         )
+        if hasattr(self, "view_script_button"):
+            self.view_script_button.configure(
+                state="normal" if file_validated and not self._busy else "disabled"
+            )
         self.review_button.configure(state="normal" if file_validated and not duplicate and not self._busy else "disabled")
         self.confirm_box.configure(state="normal" if self._review_shown and not self._busy else "disabled")
         if hasattr(self, "repeat_box"):
@@ -340,14 +431,44 @@ class PostgresPatchView(BaseView):
                 state="normal" if self._file_review and self._file_review.interrupted and not self._busy else "disabled"
             )
         self.execute_button.configure(state="normal" if reason is None else "disabled")
+        if hasattr(self, "cancel_button"):
+            self.cancel_button.configure(
+                state="normal" if self._executing and self._backend_pid and not self._cancel_requested else "disabled"
+            )
         self.reason_label.configure(text=reason or "Execution is available for this reviewed patch.")
+        self._refresh_rollback_menu()
+
+    def _read_timeouts(self) -> tuple[int, int] | None:
+        try:
+            lock = int(self.lock_timeout.get().strip())
+            stmt = int(self.statement_timeout.get().strip())
+        except (TypeError, ValueError, AttributeError):
+            alert(
+                self.winfo_toplevel(),
+                self.theme,
+                title="Invalid timeouts",
+                message="Lock timeout and statement timeout must be whole numbers.",
+            )
+            return None
+        error = validate_timeouts(lock, stmt)
+        if error:
+            alert(self.winfo_toplevel(), self.theme, title="Invalid timeouts", message=error)
+            return None
+        return lock, stmt
 
     def _browse(self) -> None:
         path = filedialog.askopenfilename(filetypes=[("SQL files", "*.sql"), ("All", "*.*")])
         if path:
             self.sql_file.delete(0, "end")
             self.sql_file.insert(0, path)
-            self._on_sql_changed()
+            self._on_sql_path_changed()
+
+    def _browse_rollback(self) -> None:
+        path = filedialog.askopenfilename(filetypes=[("SQL files", "*.sql"), ("All", "*.*")])
+        if path:
+            self.rollback_file.delete(0, "end")
+            self.rollback_file.insert(0, path)
+            self._on_description_changed()
 
     def _start_checks(self) -> None:
         if self._busy or not _postgres_connected(self.connection):
@@ -383,18 +504,54 @@ class PostgresPatchView(BaseView):
         self._sync_buttons()
         self.log("PostgreSQL administration checks finished")
 
-    def _start_validate(self) -> None:
+    def _start_validate(self, rollback_of: str = "") -> None:
         if self._busy or not (self._report and self._report.ready_to_patch and self._identity):
             return
+        timeouts = self._read_timeouts()
+        if timeouts is None:
+            return
+        lock_timeout, statement_timeout = timeouts
         path = self.sql_file.get().strip()
         description = self.description.get().strip()
+        effective_rollback_of = (rollback_of or self._rollback_of or "").strip()
+        # When validating a rollback script itself, do not attach another nested rollback file.
+        rollback_path = ""
+        if not effective_rollback_of and hasattr(self, "rollback_file"):
+            rollback_path = self.rollback_file.get().strip()
+        record_db = bool(self.db_history_var.get()) if hasattr(self, "db_history_var") else True
         identity = self._identity
         endpoint = self.connection.endpoint_label if self.connection else ""
+        profile = self.get_active_profile()
+        allow_repeat = bool(self.repeat_var.get())
+        allow_non_transactional = bool(self.nontx_var.get())
+        reconcile_interrupted = bool(self.reconcile_var.get())
         self._busy = True
         self._clear_review()
         self._sync_buttons()
 
         def task() -> None:
+            completed = set(self.service.completed_patch_identities())
+            running = set(self.service.running_patch_identities())
+            db_error = ""
+            if record_db:
+                try:
+                    connector = get_connector(DatabaseType.POSTGRESQL, profile)
+                    connection = connector.open_connection()
+                    try:
+                        # Read-only: does not CREATE SCHEMA/TABLE.
+                        db_ids = read_history_identities(connection)
+                        completed |= db_ids.completed
+                        running |= db_ids.running
+                    finally:
+                        connection.close()
+                except (DatabaseHistoryError, Exception) as exc:
+                    db_error = str(exc) or "Could not read target-database patch history."
+            if db_error:
+                from backend.services.postgres_patch.sql_patch import PatchFileReview
+
+                review = PatchFileReview(valid=False, message=db_error)
+                self.after(0, lambda: self._finish_validate(review))
+                return
             review = inspect_sql_patch(
                 path,
                 description=description,
@@ -402,12 +559,17 @@ class PostgresPatchView(BaseView):
                 system_identifier=identity.system_identifier,
                 database_oid=identity.database_oid,
                 configured_endpoint=endpoint,
-                completed_identities=self.service.completed_patch_identities(),
-                running_identities=self.service.running_patch_identities(),
+                completed_identities=completed,
+                running_identities=running,
                 legacy_running=self.service.legacy_running_patches(),
-                allow_repeat=bool(self.repeat_var.get()),
-                allow_non_transactional=bool(self.nontx_var.get()),
-                reconcile_interrupted=bool(self.reconcile_var.get()),
+                allow_repeat=allow_repeat,
+                allow_non_transactional=allow_non_transactional,
+                reconcile_interrupted=reconcile_interrupted,
+                lock_timeout_seconds=lock_timeout,
+                statement_timeout_minutes=statement_timeout,
+                record_history_in_database=record_db,
+                rollback_path=rollback_path,
+                rollback_of=effective_rollback_of,
             )
             self.after(0, lambda: self._finish_validate(review))
 
@@ -448,6 +610,9 @@ class PostgresPatchView(BaseView):
         ):
             return
         self._busy = True
+        self._executing = True
+        self._cancel_requested = False
+        self._backend_pid = 0
         self._sync_buttons()
         self._write(self.execution_box, "Starting the SQL patch.")
         report = self._report
@@ -457,7 +622,15 @@ class PostgresPatchView(BaseView):
         profile = self.get_active_profile()
 
         def on_progress(index: int, total: int) -> None:
-            self.after(0, lambda index=index, total=total: self._write(self.execution_box, f"Running statement {index} of {total}."))
+            self.after(
+                0,
+                lambda index=index, total=total: self._write(
+                    self.execution_box, f"Running statement {index} of {total}."
+                ),
+            )
+
+        def on_pid(pid: int) -> None:
+            self.after(0, lambda: self._set_backend_pid(pid))
 
         def task() -> None:
             result = run_reviewed_patch(
@@ -470,13 +643,55 @@ class PostgresPatchView(BaseView):
                 verify_query=_live_query,
                 profile=profile,
                 on_progress=on_progress,
+                on_backend_pid=on_pid,
+                cancel_requested=lambda: self._cancel_requested,
             )
             self.after(0, lambda: self._finish_execute(result.summary))
 
         threading.Thread(target=task, daemon=True).start()
 
+    def _set_backend_pid(self, pid: int) -> None:
+        self._backend_pid = int(pid or 0)
+        self._sync_buttons()
+
+    def _cancel_patch(self) -> None:
+        if not self._executing or not self._backend_pid or self._cancel_requested:
+            return
+
+        def do_cancel() -> None:
+            self._cancel_requested = True
+            pid = self._backend_pid
+            profile = self.get_active_profile()
+            self._write(self.execution_box, f"Cancelling backend {pid}…")
+            self._sync_buttons()
+
+            def task() -> None:
+                try:
+                    ok = cancel_backend(profile, pid)
+                    message = (
+                        f"Cancel signal sent to backend {pid}."
+                        if ok
+                        else f"Cancel signal to backend {pid} was not accepted."
+                    )
+                except Exception as exc:
+                    message = f"Cancel failed: {exc}"
+                self.after(0, lambda: self._write(self.execution_box, message))
+
+            threading.Thread(target=task, daemon=True).start()
+
+        confirm(
+            self.winfo_toplevel(),
+            self.theme,
+            title="Cancel Patch",
+            message="Cancel the running patch? Transactional work will roll back if still open.",
+            on_confirm=do_cancel,
+        )
+
     def _finish_execute(self, text: str) -> None:
         self._busy = False
+        self._executing = False
+        self._backend_pid = 0
+        self._cancel_requested = False
         self._review_shown = False
         if hasattr(self, "confirm_var"):
             self.confirm_var.set(False)
@@ -484,6 +699,119 @@ class PostgresPatchView(BaseView):
         self._show_history()
         self._sync_buttons()
         self.log("PostgreSQL SQL patch finished")
+
+    def _view_full_script(self) -> None:
+        review = self._file_review
+        if not review or not review.valid:
+            return
+        window = ctk.CTkToplevel(self)
+        window.title(f"Full script — {review.name}")
+        window.geometry("780x560")
+        window.configure(fg_color=self.theme.c("bg_dialog"))
+        body = ctk.CTkFrame(window, fg_color=self.theme.c("bg_dialog"), corner_radius=0)
+        body.pack(fill="both", expand=True, padx=12, pady=12)
+        ctk.CTkLabel(
+            body,
+            text=(
+                f"{review.statement_count} statements: "
+                f"{review.transactional_count} transactional, "
+                f"{review.non_transactional_count} non-transactional"
+            ),
+            font=self.theme.font(9),
+            text_color=self.theme.c("text_primary"),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+        script = ctk.CTkTextbox(
+            body,
+            height=280,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_entry"),
+            fg_color="#FFFFFF",
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9, mono=True),
+        )
+        script.pack(fill="both", expand=True)
+        from backend.services.mysql_patch.redaction import redact_text
+
+        redacted = redact_text(review.script_text or "") or ""
+        numbered = "\n".join(f"{i:>4}| {line}" for i, line in enumerate(redacted.splitlines(), start=1))
+        script.insert("1.0", numbered)
+        script.configure(state="disabled")
+        table = ctk.CTkTextbox(
+            body,
+            height=140,
+            corner_radius=0,
+            border_width=1,
+            border_color=self.theme.c("border_entry"),
+            fg_color="#FFFFFF",
+            text_color=self.theme.c("text_primary"),
+            font=self.theme.font(9, mono=True),
+        )
+        table.pack(fill="x", pady=(8, 0))
+        rows = ["#\tline\ttype\tpreview"]
+        for item in review.statements:
+            rows.append(f"{item.index}\t{item.start_line}\t{item.effect}\t{item.preview}")
+        table.insert("1.0", "\n".join(rows))
+        table.configure(state="disabled")
+
+    def _refresh_rollback_menu(self) -> None:
+        if not hasattr(self, "rollback_menu"):
+            return
+        database = ""
+        if self._report and self._report.database_name:
+            database = self._report.database_name
+        elif self.connection and self.connection.database:
+            database = self.connection.database
+        entries = self.service.patches_with_rollback(database) if database else []
+        labels = ["(none)"]
+        self._rollback_options = {"(none)": None}
+        for entry in entries:
+            label = f"{entry.patch_name or entry.sql_file} ({entry.patch_id[:8]})"
+            labels.append(label)
+            self._rollback_options[label] = entry
+        current = self.rollback_pick.get() if hasattr(self, "rollback_pick") else "(none)"
+        self.rollback_menu.configure(values=labels)
+        if current not in labels:
+            self.rollback_pick.set("(none)")
+
+    def _on_rollback_pick(self, choice: str) -> None:
+        entry = self._rollback_options.get(choice)
+        if entry is None:
+            return
+        path = (entry.rollback_file or "").strip()
+        expected = (entry.rollback_checksum or "").strip().lower()
+        if not path:
+            alert(self.winfo_toplevel(), self.theme, title="Rollback unavailable", message="No rollback file is stored.")
+            return
+        try:
+            current = file_sha256(path).lower()
+        except OSError as exc:
+            alert(
+                self.winfo_toplevel(),
+                self.theme,
+                title="Rollback file missing",
+                message=f"Could not read rollback file: {exc}",
+            )
+            return
+        if current != expected:
+            alert(
+                self.winfo_toplevel(),
+                self.theme,
+                title="Rollback checksum changed",
+                message="The rollback file no longer matches the stored checksum. It was not loaded.",
+            )
+            return
+        self.sql_file.delete(0, "end")
+        self.sql_file.insert(0, path)
+        self.rollback_file.delete(0, "end")
+        self.description.delete(0, "end")
+        self.description.insert(0, f"Rollback of {entry.patch_name or entry.patch_id}")
+        # Clears form state (and temporarily clears _rollback_of); restore the link after.
+        self._on_sql_path_changed()
+        self._rollback_of = entry.patch_id
+        # Checkbox re-validate / Validate SQL File reuse self._rollback_of.
+        self._start_validate()
 
     def _show_history(self) -> None:
         if not hasattr(self, "history_box"):
@@ -499,6 +827,7 @@ class PostgresPatchView(BaseView):
             if database and (entry.target_database or "").lower() == database
         ]
         self._write(self.history_box, format_history_lines(entries))
+        self._refresh_rollback_menu()
 
 
 def _postgres_connected(connection) -> bool:

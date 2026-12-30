@@ -33,6 +33,19 @@ class WinGroupBox(ctk.CTkFrame):
         super().__init__(master, fg_color=theme.c("bg_dialog"), corner_radius=0, **kwargs)
         self.theme = theme
         self._title = title
+        caption = (title or "").strip()
+
+        # CTkLabel defaults to height 28. At 150% scaling that caption is taller
+        # than the space above the border, so it covers the controls underneath.
+        caption_h = 0
+        if caption:
+            font = _font(theme, "label")
+            caption_h = max(16, int(font.metrics("linespace")) + 2)
+
+        box_top = max(8, (caption_h + 1) // 2) if caption else 0
+        # The caption hangs below the top border; keep the body under that edge.
+        hang = max(0, caption_h - box_top) if caption else 0
+        body_top = max(theme.spacing("md"), hang + theme.spacing("xs"))
 
         self._box = ctk.CTkFrame(
             self,
@@ -41,23 +54,26 @@ class WinGroupBox(ctk.CTkFrame):
             border_width=1,
             border_color=theme.c("border_group"),
         )
-        self._box.pack(fill="both", expand=True, padx=0, pady=(8, 0))
+        self._box.pack(fill="both", expand=True, padx=0, pady=(box_top, 0))
 
-        if title:
-            ctk.CTkLabel(
+        if caption:
+            self._caption = ctk.CTkLabel(
                 self,
-                text=f"  {title}  ",
-                font=_font(theme, "label"),
+                text=f"  {caption}  ",
+                font=font,
+                height=caption_h,
                 text_color=theme.c("text_primary"),
                 fg_color=theme.c("bg_dialog"),
-            ).place(x=10, y=0, anchor="nw")
+            )
+            self._caption.place(x=10, y=0, anchor="nw")
+            self._caption.lift()
 
         self.body = ctk.CTkFrame(self._box, fg_color=theme.c("bg_dialog"), corner_radius=0)
         self.body.pack(
             fill="both",
             expand=True,
             padx=theme.spacing("md"),
-            pady=(theme.spacing("md"), theme.spacing("sm")),
+            pady=(body_top, theme.spacing("sm")),
         )
 
 

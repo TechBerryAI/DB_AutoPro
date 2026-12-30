@@ -32,6 +32,21 @@ class JSONFormatter(logging.Formatter):
         return json.dumps(log_data)
 
 
+def to_local_time(raw: Any) -> datetime | None:
+    """Convert a stored log timestamp to this machine's local timezone.
+
+    Timestamps without an offset are treated as UTC. Returns None when the
+    value cannot be parsed.
+    """
+    try:
+        ts = datetime.fromisoformat(str(raw))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return ts.astimezone()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 class AuditLogger:
     """Dedicated audit log writer for compliance tracking."""
 

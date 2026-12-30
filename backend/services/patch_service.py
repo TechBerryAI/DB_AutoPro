@@ -60,7 +60,13 @@ class PatchService:
         database_oid: str = "",
         redact_literals: bool = False,
         executor: Callable[[str], None] | None = None,
+        on_entry: Callable[[PatchHistoryEntry], None] | None = None,
         audit_result: bool = True,
+        lock_timeout_seconds: int = 5,
+        statement_timeout_minutes: int = 15,
+        rollback_file: str = "",
+        rollback_checksum: str = "",
+        rollback_of: str = "",
     ) -> PatchHistoryEntry:
         """Execute SQL patch file against target database."""
         sql_path = Path(request.sql_file)
@@ -69,6 +75,8 @@ class PatchService:
 
         patch_id = str(uuid.uuid4())
         executed_at = datetime.now(timezone.utc)
+        rb_file = (rollback_file or request.rollback_file or "").strip()
+        rb_checksum = (rollback_checksum or "").strip()
 
         entry = PatchHistoryEntry(
             patch_id=patch_id,
@@ -77,7 +85,7 @@ class PatchService:
             executed_at=executed_at,
             status=OperationStatus.RUNNING,
             executed_by=user,
-            rollback_available=request.rollback_file is not None,
+            rollback_available=bool(rb_file and rb_checksum),
             target_database=target_database,
             target_host=target_host,
             checksum_sha256=checksum_sha256,
@@ -85,6 +93,11 @@ class PatchService:
             patch_name=patch_name or sql_path.name,
             system_identifier=system_identifier,
             database_oid=database_oid,
+            lock_timeout_seconds=int(lock_timeout_seconds),
+            statement_timeout_minutes=int(statement_timeout_minutes),
+            rollback_file=rb_file,
+            rollback_checksum=rb_checksum,
+            rollback_of=(rollback_of or "").strip(),
         )
         stored_early = executor is not None
         if stored_early:
@@ -94,6 +107,8 @@ class PatchService:
             except OSError as exc:
                 self._history.remove(entry)
                 raise PatchError("Patch history could not be saved. The patch was not executed.") from exc
+            if on_entry is not None:
+                on_entry(entry)
 
         try:
             sql_content = sql_path.read_text(encoding="utf-8")
@@ -111,7 +126,10 @@ class PatchService:
 
         except Exception as exc:
             entry.status = OperationStatus.FAILED
-            entry.error = _sanitized_error(exc, redact_literals=redact_literals)
+            detail = _sanitized_error(exc, redact_literals=redact_literals)
+            # Keep notes already written on the entry (e.g. DB history update failure).
+            prior = (entry.error or "").strip()
+            entry.error = f"{prior} {detail}".strip() if prior else detail
             audit.log("patch_execute", user, str(sql_path), "failed", {"error": entry.error, "patch_id": patch_id})
             raise PatchError(
                 f"Patch execution failed: {entry.error}",
@@ -134,39 +152,19 @@ class PatchService:
         return entry
 
     def rollback_patch(self, patch_id: str, user: str = "system") -> PatchHistoryEntry:
-        """Rollback a previously applied patch using its rollback file."""
+        """Removed unsafe path: never mark a rollback completed without running SQL.
+
+        Callers must load the rollback file through the reviewed PostgreSQL patch
+        pipeline (validate → review → confirm → execute → verify).
+        """
+        del user
         entry = self._find_patch(patch_id)
-        if not entry.rollback_available:
+        if not entry.rollback_available or not (entry.rollback_file or "").strip():
             raise PatchError(f"No rollback available for patch {patch_id}")
-
-        rollback_path = Path(entry.sql_file).with_name(
-            Path(entry.sql_file).stem + "_rollback.sql"
+        raise PatchError(
+            "PatchService.rollback_patch no longer executes SQL. "
+            "Use the reviewed Patching pipeline with the stored rollback file."
         )
-        if not rollback_path.exists():
-            raise PatchError(f"Rollback file not found: {rollback_path}")
-
-        rollback_entry = PatchHistoryEntry(
-            patch_id=str(uuid.uuid4()),
-            sql_file=str(rollback_path),
-            description=f"Rollback of {patch_id}",
-            executed_at=datetime.now(timezone.utc),
-            status=OperationStatus.RUNNING,
-            executed_by=user,
-            rollback_available=False,
-        )
-
-        try:
-            sql_content = rollback_path.read_text(encoding="utf-8")
-            rollback_entry.status = OperationStatus.COMPLETED
-            audit.log("patch_rollback", user, patch_id, "success")
-        except Exception as exc:
-            rollback_entry.status = OperationStatus.FAILED
-            raise PatchError(f"Rollback failed: {exc}") from exc
-        finally:
-            self._history.append(rollback_entry)
-            self._save_history()
-
-        return rollback_entry
 
     def annotate_patch(self, patch_id: str, **fields: object) -> PatchHistoryEntry:
         """Update fields already stored for a patch. Does not execute SQL."""
@@ -176,14 +174,50 @@ class PatchService:
             "verification_summary",
             "apply_result",
             "error",
+            "recorded_in_database",
+            "lock_timeout_seconds",
+            "statement_timeout_minutes",
+            "rollback_file",
+            "rollback_checksum",
+            "rollback_of",
+            "rollback_available",
         }
         unknown = set(fields) - allowed
         if unknown:
             raise PatchError(f"Unknown patch history field: {', '.join(sorted(unknown))}")
+        apply_result = fields.get("apply_result")
+        if apply_result is not None:
+            allowed_results = {
+                "",
+                "committed",
+                "rolled_back",
+                "rollback_unconfirmed",
+                "partial",
+                "not_committed",
+                "cancelled",
+            }
+            if str(apply_result) not in allowed_results:
+                raise PatchError(f"Unknown apply_result: {apply_result}")
         for key, value in fields.items():
             setattr(entry, key, value)
         self._save_history()
         return entry
+
+    def patches_with_rollback(self, database: str) -> list[PatchHistoryEntry]:
+        """Completed patches for a database that still have a rollback file recorded."""
+        database_name = (database or "").strip().lower()
+        found: list[PatchHistoryEntry] = []
+        for entry in self._history:
+            if entry.status is not OperationStatus.COMPLETED:
+                continue
+            if (entry.target_database or "").lower() != database_name:
+                continue
+            if not entry.rollback_available:
+                continue
+            if not (entry.rollback_file or "").strip() or not (entry.rollback_checksum or "").strip():
+                continue
+            found.append(entry)
+        return list(reversed(found))
 
     def completed_patch_identities(self) -> set[tuple[str, str, str]]:
         """Checksum, cluster system identifier, and database OID for completed patches.

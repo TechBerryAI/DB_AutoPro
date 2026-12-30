@@ -17,7 +17,7 @@ import psutil
 
 from backend.connectors.base import get_connector, resolve_connection
 from backend.core.config import get_settings
-from backend.core.logging import get_logger
+from backend.core.logging import get_logger, to_local_time
 from backend.models.schemas import DashboardStats, DatabaseType, HealthCheckResult, OperationStatus
 from backend.services.backup_service import BackupService
 from backend.services.patch_service import PatchService
@@ -724,7 +724,10 @@ class MonitoringService:
         for record in reversed(self._iter_audit_records()):
             extra = record.get("data", {})
             ts = record.get("timestamp", "")
-            if isinstance(ts, str) and "T" in ts:
+            local = to_local_time(ts)
+            if local is not None:
+                ts = local.strftime("%H:%M:%S")
+            elif isinstance(ts, str) and "T" in ts:
                 ts = ts.split("T")[1][:8]
             events.append({
                 "time": ts,

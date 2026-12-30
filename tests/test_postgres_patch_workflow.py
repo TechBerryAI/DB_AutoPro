@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from backend.core.exceptions import ConnectorError
 from backend.models.schemas import PatchHistoryEntry
 from backend.services.patch_service import PatchService
@@ -623,4 +625,296 @@ def test_an_interrupted_history_row_is_not_rerun_until_reconciled(monkeypatch, t
     assert repeated.executed is True
     assert script.calls == 1
 
+
+def test_rollback_patch_never_marks_completed_without_sql(monkeypatch, tmp_path):
+    """PatchService.rollback_patch must not record a completed rollback without running SQL."""
+    from backend.core.exceptions import PatchError
+    from backend.models.schemas import OperationStatus
+    from datetime import datetime, timezone
+
+    service = _service(monkeypatch, tmp_path)
+    rb = tmp_path / "demo_rollback.sql"
+    rb.write_text("SELECT 1;\n", encoding="utf-8")
+    entry = PatchHistoryEntry(
+        patch_id="orig-1",
+        sql_file=str(tmp_path / "demo.sql"),
+        description="demo",
+        executed_at=datetime.now(timezone.utc),
+        status=OperationStatus.COMPLETED,
+        executed_by="dba",
+        rollback_available=True,
+        rollback_file=str(rb),
+        rollback_checksum="abc",
+        target_database="postgres",
+    )
+    service._history.append(entry)
+    service._save_history()
+    before = len(service.get_history())
+    with pytest.raises(PatchError) as caught:
+        service.rollback_patch("orig-1", user="dba")
+    assert "reviewed Patching pipeline" in str(caught.value)
+    assert len(service.get_history()) == before
+    assert all(item.status is not OperationStatus.COMPLETED or item.patch_id == "orig-1" for item in service.get_history())
+
+
+def test_reviewed_patch_stores_timeout_fields(monkeypatch, tmp_path):
+    service = _service(monkeypatch, tmp_path)
+    script = _Script()
+    review = _review(tmp_path, service)
+    review.lock_timeout_seconds = 9
+    review.statement_timeout_minutes = 2
+    result = _run(monkeypatch, service, _ready_report(), review, script=script)
+    saved = json.loads((tmp_path / "patch_history.json").read_text(encoding="utf-8"))
+    assert result.executed is True
+    assert saved[0]["lock_timeout_seconds"] == 9
+    assert saved[0]["statement_timeout_minutes"] == 2
+
+
+def test_old_history_json_loads_without_new_fields(monkeypatch, tmp_path):
+    history = tmp_path / "patch_history.json"
+    history.write_text(
+        json.dumps(
+            [
+                {
+                    "patch_id": "legacy",
+                    "sql_file": "old.sql",
+                    "description": "",
+                    "executed_at": "2026-01-01T00:00:00+00:00",
+                    "status": "completed",
+                    "executed_by": "dba",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("backend.services.patch_service.HISTORY_FILE", history)
+    service = PatchService()
+    entry = service.get_history()[0]
+    assert entry.lock_timeout_seconds == 5
+    assert entry.statement_timeout_minutes == 15
+    assert entry.rollback_file == ""
+
+
+def test_read_history_identities_does_not_create_table():
+    from backend.services.postgres_patch.db_history import read_history_identities
+    from tests.test_postgres_patch_script import _Connection
+
+    connection = _Connection()
+    connection.regclass_value = None
+    ids = read_history_identities(connection)
+    assert ids.completed == set()
+    assert ids.running == set()
+    assert connection.statements == []  # only to_regclass via cursor, not CREATE
+
+
+def test_execution_blocks_when_db_history_shows_completed(monkeypatch, tmp_path):
+    service = _service(monkeypatch, tmp_path)
+    script = _Script()
+    review = _review(tmp_path, service)
+    review.record_history_in_database = True
+
+    class _Conn:
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params=None):
+            self.sql = sql
+
+        def fetchone(self):
+            return ("dbautopro.patch_history",)
+
+        def fetchall(self):
+            return [
+                {
+                    "checksum_sha256": review.checksum_sha256,
+                    "system_identifier": review.system_identifier,
+                    "database_oid": review.database_oid,
+                    "status": "completed",
+                }
+            ]
+
+        def close(self):
+            return None
+
+    class _Connector:
+        def open_connection(self):
+            return _Conn()
+
+    monkeypatch.setattr(
+        "backend.services.postgres_patch.workflow.get_connector",
+        lambda *_a, **_k: _Connector(),
+    )
+    result = _run(monkeypatch, service, _ready_report(), review, script=script)
+    assert result.executed is False
+    assert "re-checked at execution" in result.summary
+    assert script.calls == 0
+
+
+def test_on_entry_receives_history_entry(monkeypatch, tmp_path):
+    service = _service(monkeypatch, tmp_path)
+    seen = {"entry": None}
+
+    def capture(entry):
+        seen["entry"] = entry
+
+    path = tmp_path / "on_entry.sql"
+    path.write_text("SELECT 1;\n", encoding="utf-8")
+    from backend.models.schemas import DatabaseType, PatchRequest
+
+    def executor(sql: str) -> None:
+        assert seen["entry"] is not None
+        assert seen["entry"].status.value == "running"
+
+    entry = service.execute_patch(
+        PatchRequest(profile="default", db_type=DatabaseType.POSTGRESQL, sql_file=str(path)),
+        user="dba",
+        checksum_sha256="abc",
+        system_identifier="1",
+        database_oid="2",
+        executor=executor,
+        on_entry=capture,
+        audit_result=False,
+    )
+    assert seen["entry"].patch_id == entry.patch_id
+    assert entry.status.value == "completed"
+
+
+def test_mark_failed_updates_running_row():
+    from datetime import datetime, timezone
+
+    from backend.models.schemas import OperationStatus, PatchHistoryEntry
+    from backend.services.postgres_patch.db_history import mark_failed_on_fresh_connection
+
+    updated = {"sql": ""}
+
+    class _Conn:
+        autocommit = False
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params=None):
+            updated["sql"] = sql
+            updated["params"] = params
+
+        def fetchone(self):
+            return ("dbautopro.patch_history",)
+
+        def commit(self):
+            return None
+
+        def close(self):
+            return None
+
+    entry = PatchHistoryEntry(
+        patch_id="11111111-1111-1111-1111-111111111111",
+        sql_file="x.sql",
+        description="",
+        executed_at=datetime.now(timezone.utc),
+        status=OperationStatus.RUNNING,
+        executed_by="dba",
+    )
+    note = mark_failed_on_fresh_connection(lambda: _Conn(), entry, apply_result="partial")
+    assert note is None
+    assert entry.status is OperationStatus.FAILED
+    assert entry.apply_result == "partial"
+    assert "UPDATE" in updated["sql"].upper()
+
+
+def test_rollback_of_survives_override_revalidation(monkeypatch, tmp_path):
+    """Picked rollback_of must remain when Validate / override checkbox re-runs validation."""
+    from backend.models.schemas import DatabaseType, PatchRequest
+
+    service = _service(monkeypatch, tmp_path)
+    rb = tmp_path / "undo.sql"
+    rb.write_text("SELECT 1;\n", encoding="utf-8")
+    original_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    # Simulate view: path change clears link; pick sets it after; option re-validate uses stored value.
+    state = {"rollback_of": ""}
+
+    def on_sql_path_changed() -> None:
+        state["rollback_of"] = ""
+
+    def on_rollback_pick(patch_id: str) -> None:
+        on_sql_path_changed()
+        state["rollback_of"] = patch_id
+
+    def start_validate(rollback_of: str = "") -> str:
+        return (rollback_of or state["rollback_of"] or "").strip()
+
+    on_rollback_pick(original_id)
+    # Tick override / click Validate → no argument.
+    assert start_validate() == original_id
+    # Description edit must not clear the link.
+    assert start_validate() == original_id
+    # SQL path change clears it.
+    on_sql_path_changed()
+    assert start_validate() == ""
+
+    on_rollback_pick(original_id)
+    review = inspect_sql_patch(
+        str(rb),
+        description=f"Rollback of {original_id}",
+        target_database="postgres",
+        system_identifier="1001",
+        database_oid="2002",
+        configured_endpoint="192.168.1.113:5432",
+        completed_identities=set(),
+        allow_non_transactional=False,
+        rollback_of=start_validate(),  # as after ticking an override checkbox
+    )
+    assert review.valid is True
+    assert review.rollback_of == original_id
+
+    script = _Script()
+    result = _run(monkeypatch, service, _ready_report(), review, script=script)
+    assert result.executed is True
+    saved = json.loads((tmp_path / "patch_history.json").read_text(encoding="utf-8"))
+    assert saved[0]["rollback_of"] == original_id
+
+
+def test_execute_patch_appends_prior_error_note(monkeypatch, tmp_path):
+    """DB-history failure notes on entry.error must survive PatchService's except handler."""
+    from backend.core.exceptions import PatchError
+    from backend.models.schemas import DatabaseType, PatchRequest
+
+    service = _service(monkeypatch, tmp_path)
+    path = tmp_path / "boom.sql"
+    path.write_text("SELECT 1;\n", encoding="utf-8")
+    seen = {"entry": None}
+
+    def on_entry(entry) -> None:
+        seen["entry"] = entry
+
+    def executor(_sql: str) -> None:
+        seen["entry"].error = "Could not update dbautopro.patch_history after failure"
+        raise RuntimeError("statement failed password=secret")
+
+    with pytest.raises(PatchError) as caught:
+        service.execute_patch(
+            PatchRequest(profile="default", db_type=DatabaseType.POSTGRESQL, sql_file=str(path)),
+            user="dba",
+            executor=executor,
+            on_entry=on_entry,
+            redact_literals=True,
+            audit_result=False,
+        )
+    entry = service.get_history()[-1]
+    assert "Could not update dbautopro.patch_history after failure" in entry.error
+    assert "statement failed" in entry.error
+    assert "secret" not in entry.error
+    assert "Could not update dbautopro.patch_history after failure" in str(caught.value)
 

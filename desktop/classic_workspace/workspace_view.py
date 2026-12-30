@@ -11,6 +11,7 @@ import customtkinter as ctk
 from desktop.classic_workspace.chrome import cx
 from desktop.classic_workspace.object_explorer import ObjectExplorer
 from desktop.classic_workspace.properties_panel import PropertiesPanel
+from desktop.classic_workspace.status_blinker import BlinkingStatusDot
 from desktop.classic_workspace.tree_model import NodeKind, TreeNodeData
 from desktop.connection import ConnectionResult, test_connection
 from desktop.connection_store import SavedServer, load_saved_servers
@@ -77,7 +78,7 @@ class ClassicWorkspaceView(BaseView):
         self._active_content: str = "workspace"
         self._breadcrumb: ctk.CTkLabel | None = None
         self._crumb_bar: ctk.CTkFrame | None = None
-        self._status_dot: ctk.CTkLabel | None = None
+        self._status_dot: BlinkingStatusDot | None = None
         self._status_detail: ctk.CTkLabel | None = None
         self._status_meta: ctk.CTkLabel | None = None
         self._title_icons: list = []
@@ -180,12 +181,10 @@ class ClassicWorkspaceView(BaseView):
         )
         status.grid(row=4, column=0, sticky="ew")
         status.grid_propagate(False)
-        self._status_dot = ctk.CTkLabel(
+        self._status_dot = BlinkingStatusDot(
             status,
-            text="●",
-            width=16,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-            text_color=cx(self.theme, "status_muted"),
+            idle_color=cx(self.theme, "status_muted"),
+            is_connected=lambda: bool(self.connection),
         )
         self._status_dot.pack(side="left", padx=(10, 2))
         self._status = ctk.CTkLabel(
@@ -717,7 +716,7 @@ class ClassicWorkspaceView(BaseView):
             engine = str(getattr(self.connection.db_type, "value", self.connection.db_type)).upper()
             self._status.configure(text=f"Connected  ·  {engine}  ·  {name}")
             if self._status_dot:
-                self._status_dot.configure(text_color=cx(self.theme, "active_dot"))
+                self._status_dot.start()
             if disc is not None and disc.winfo_exists():
                 disc.configure(
                     state="normal",
@@ -726,7 +725,7 @@ class ClassicWorkspaceView(BaseView):
         else:
             self._status.configure(text="Disconnected")
             if self._status_dot:
-                self._status_dot.configure(text_color=cx(self.theme, "status_muted"))
+                self._status_dot.stop()
             if disc is not None and disc.winfo_exists():
                 disc.configure(
                     state="disabled",
@@ -964,6 +963,8 @@ class ClassicWorkspaceView(BaseView):
         )
 
     def on_connection_changed(self) -> None:
+        # Update the indicator first so a failing page refresh cannot leave it stale.
+        self._refresh_connection_status()
         for page in self._pages.values():
             if hasattr(page, "set_connection"):
                 try:

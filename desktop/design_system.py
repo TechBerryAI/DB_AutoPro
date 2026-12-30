@@ -255,7 +255,7 @@ def card(
     """Windows GroupBox-style surface. Returns (shell, body)."""
     from desktop.win_widgets import win_group_box
 
-    return win_group_box(parent, theme, title=title or " ")
+    return win_group_box(parent, theme, title=title)
 
 
 def data_table(

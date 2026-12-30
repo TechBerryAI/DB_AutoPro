@@ -248,6 +248,9 @@ class ReportService:
         return success, failed
 
     def _record_matches_db(self, record: dict, db_type: DatabaseType | None) -> bool:
+        # App sign-ins are audit events only; keep them out of operation totals.
+        if str(record.get("data", {}).get("action", "")).lower() == "login":
+            return False
         if not db_type:
             return True
         details = record.get("data", {}).get("details") or {}

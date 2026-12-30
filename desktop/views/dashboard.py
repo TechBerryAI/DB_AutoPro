@@ -1196,6 +1196,7 @@ class DashboardView(BaseView):
             ("backup", "failed"): "Backup failed",
             ("restore", "success"): "Restore completed",
             ("restore", "failed"): "Restore failed",
+            ("login", "success"): "User signed in",
             ("connect", "success"): "Database connection established",
             ("connect", "failed"): "Database connection failed",
             ("migration", "success"): "Migration executed",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import customtkinter as ctk
 
+from backend.core.logging import to_local_time
 from backend.services.monitoring_service import MonitoringService
 from desktop.theme import ThemeManager
 from desktop.views.base_view import BaseView
@@ -75,7 +76,12 @@ class MonitoringView(BaseView):
             return text
         if not isinstance(rec, dict) or "message" not in rec:
             return text
-        stamp = str(rec.get("timestamp", ""))[:19].replace("T", " ")
+        raw = str(rec.get("timestamp", ""))
+        local = to_local_time(raw)
+        if local is not None:
+            stamp = local.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            stamp = raw[:19].replace("T", " ")
         level = str(rec.get("level", "INFO"))
         return f"{stamp}  {level:<7}  {rec.get('message', '')}"
 
