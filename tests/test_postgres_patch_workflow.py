@@ -65,6 +65,50 @@ def _review(
     )
 
 
+def _empty_history_connector():
+    """Stand in for the target database so workflow tests do not open a real server."""
+
+    class _Conn:
+        autocommit = False
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=None):
+            self.sql = sql
+
+        def fetchone(self):
+            return (None,)
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            return None
+
+        def commit(self):
+            return None
+
+    class _Connector:
+        def open_connection(self):
+            return _Conn()
+
+    return _Connector()
+
+
+def _stub_empty_db_history(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "backend.services.postgres_patch.workflow.get_connector",
+        lambda *_args, **_kwargs: _empty_history_connector(),
+    )
+
+
 def _run(
     monkeypatch,
     service,
@@ -76,7 +120,10 @@ def _run(
     confirmed=True,
     operator="dba",
     target_host=None,
+    stub_history=True,
 ):
+    if stub_history:
+        _stub_empty_db_history(monkeypatch)
     monkeypatch.setattr(
         "backend.services.patch_service.get_connector",
         lambda *_args, **_kwargs: script,
@@ -395,6 +442,7 @@ def test_a_partial_failure_names_committed_statements(monkeypatch, tmp_path):
             completed_count=1,
         )
 
+    _stub_empty_db_history(monkeypatch)
     result = run_reviewed_patch(
         report=_ready_report(),
         review=review,
@@ -423,6 +471,7 @@ def test_a_run_is_recorded_before_sql_starts(monkeypatch, tmp_path):
         seen["running"] = service.running_patch_identities()
         raise ConnectorError("connection dropped")
 
+    _stub_empty_db_history(monkeypatch)
     result = run_reviewed_patch(
         report=_ready_report(),
         review=review,
@@ -750,7 +799,7 @@ def test_execution_blocks_when_db_history_shows_completed(monkeypatch, tmp_path)
         "backend.services.postgres_patch.workflow.get_connector",
         lambda *_a, **_k: _Connector(),
     )
-    result = _run(monkeypatch, service, _ready_report(), review, script=script)
+    result = _run(monkeypatch, service, _ready_report(), review, script=script, stub_history=False)
     assert result.executed is False
     assert "re-checked at execution" in result.summary
     assert script.calls == 0
