@@ -230,8 +230,6 @@ def test_invalid_json_is_left_unchanged_and_has_no_backup(tmp_path):
 
 
 def test_reloaded_profile_fills_the_connection_form_without_showing_passwords(tmp_path, monkeypatch):
-    import customtkinter as ctk
-
     from desktop.connection_panel import ConnectionPanel
     from desktop.theme import ThemeManager
 
@@ -243,7 +241,9 @@ def test_reloaded_profile_fills_the_connection_form_without_showing_passwords(tm
     connection = reloaded.to_connection_result()
     logged: list[str] = []
 
-    root = ctk.CTk()
+    from tests.tk_root import create_tk_root
+
+    root = create_tk_root(withdraw=False)
     try:
         panel = ConnectionPanel(root, ThemeManager(), log_callback=lambda message, _level: logged.append(message))
         panel.load_from_connection(connection)
@@ -311,14 +311,14 @@ def test_remove_server_persists_and_does_not_reappear(tmp_path, monkeypatch):
 
 
 def test_engine_tile_puts_the_engine_name_in_the_address_bar(tmp_path, monkeypatch):
-    import customtkinter as ctk
-
     from backend.models.schemas import DatabaseType
     from desktop.connection_panel import ConnectionPanel
     from desktop.theme import ThemeManager
 
     monkeypatch.setattr("desktop.connection_store.STORE_PATH", tmp_path / "saved_servers.json")
-    root = ctk.CTk()
+    from tests.tk_root import create_tk_root
+
+    root = create_tk_root(withdraw=False)
     try:
         panel = ConnectionPanel(root, ThemeManager())
         panel._on_engine_tile(DatabaseType.POSTGRESQL)

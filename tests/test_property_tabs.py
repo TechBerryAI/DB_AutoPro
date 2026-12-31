@@ -21,8 +21,9 @@ def _rows(panel: PropertiesPanel) -> dict[str, str]:
 
 
 def test_general_holds_the_session_and_permissions_does_not():
-    root = ctk.CTk()
-    root.withdraw()
+    from tests.tk_root import create_tk_root
+
+    root = create_tk_root()
     try:
         panel = PropertiesPanel(root, ThemeManager.classic_light())
         panel.pack(fill="both", expand=True)

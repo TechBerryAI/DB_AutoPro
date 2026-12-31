@@ -13,8 +13,9 @@ IDLE = "#6D6D6D"
 
 @pytest.fixture(scope="module")
 def root():
-    window = ctk.CTk()
-    window.withdraw()
+    from tests.tk_root import create_tk_root
+
+    window = create_tk_root()
     yield window
     window.destroy()
 

@@ -17,8 +17,9 @@ def _groups(widget):
 
 
 def test_patch_page_captions_do_not_cover_controls():
-    root = ctk.CTk()
-    root.withdraw()
+    from tests.tk_root import create_tk_root
+
+    root = create_tk_root()
     try:
         view = PostgresPatchView(root, ThemeManager(), lambda *_: None)
         view.pack(fill="both", expand=True)

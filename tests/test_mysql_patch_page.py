@@ -38,8 +38,6 @@ def test_mysql_patch_page_is_in_operations_and_does_not_require_a_db_session():
 
 
 def test_patching_page_uses_mysql_management_for_a_mysql_session():
-    import customtkinter as ctk
-
     from desktop.theme import ThemeManager
     from desktop.views.mysql_patch_view import MysqlPatchView
     from desktop.views.patch_view import PatchView, uses_mysql_patch_workflow
@@ -49,8 +47,9 @@ def test_patching_page_uses_mysql_management_for_a_mysql_session():
     assert uses_mysql_patch_workflow(SimpleNamespace(db_type="oracle")) is False
     assert uses_mysql_patch_workflow(None) is False
 
-    root = ctk.CTk()
-    root.withdraw()
+    from tests.tk_root import create_tk_root
+
+    root = create_tk_root()
     try:
         page = PatchView(
             root,

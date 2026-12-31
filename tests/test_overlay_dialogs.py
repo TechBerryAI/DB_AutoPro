@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import customtkinter as ctk
-
 from desktop.overlay import alert
 from desktop.theme import ThemeManager
 
 
 def test_repeated_migration_dialogs_do_not_leave_dead_windows():
-    root = ctk.CTk()
-    root.withdraw()
+    from tests.tk_root import create_tk_root
+
+    root = create_tk_root()
     theme = ThemeManager()
     try:
         for index in range(6):

@@ -45,5 +45,28 @@ jobs:
       - name: Install pytest
         run: python -m pip install pytest
 
+      - name: Check Tcl is readable
+        shell: pwsh
+        run: |
+          $prefix = python -c "import sys; print(sys.base_prefix)"
+          $tcl = Join-Path $prefix "tcl\tcl8.6"
+          $tk = Join-Path $prefix "tcl\tk8.6"
+          $init = Join-Path $tcl "init.tcl"
+          $readable = $false
+          for ($i = 0; $i -lt 8; $i++) {
+            try {
+              Get-Content -LiteralPath $init -TotalCount 1 | Out-Null
+              $readable = $true
+              break
+            } catch {
+              Start-Sleep -Seconds 1
+            }
+          }
+          if (-not $readable) {
+            throw "Tcl init.tcl could not be read: $init"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "TCL_LIBRARY=$tcl"
+          Add-Content -Path $env:GITHUB_ENV -Value "TK_LIBRARY=$tk"
+
       - name: Run test suite
         run: python -m pytest tests/ -q --tb=short
